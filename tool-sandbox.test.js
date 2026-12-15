@@ -22,6 +22,9 @@ import {
   isProcMountFailure,
   toolSandboxRefusal,
   PROC_COVER_DIRS,
+  BUNDLED_BWRAP,
+  rootDirs,
+  mountTarget,
   _resetToolSandboxForTest,
 } from './tool-sandbox.js'
 
@@ -38,7 +41,7 @@ function fakeSpawn(stdoutLines, { status = 0, error } = {}) {
 }
 
 // parentMove, jobsMeta 는 그 폴더가 있을 때만 기대에 든다(root 로 돌면 /workspace 아래가 실제로 생긴다). 늘 넣어 둔다
-const PASS_LINES = ['runner=blocked', 'runnerState=blocked', 'protected=blocked', 'jobsMeta=blocked', 'bwrapDir=blocked', 'etc=blocked', 'rootHome=blocked', 'appStaging=blocked', 'rootNodeModules=blocked', 'dpkgState=blocked', 'aptArchives=blocked', 'home=moved', 'tmp=written', 'umount=blocked', 'parentMove=blocked', 'runnerPid=hidden']
+const PASS_LINES = ['runner=blocked', 'runnerState=blocked', 'protected=blocked', 'jobsMeta=blocked', 'bwrapDir=blocked', 'usrBin=blocked', 'rootDir=blocked', 'etc=blocked', 'rootHome=blocked', 'appStaging=blocked', 'rootNodeModules=blocked', 'dpkgState=blocked', 'aptArchives=blocked', 'home=moved', 'tmp=written', 'umount=blocked', 'parentMove=blocked', 'runnerPid=hidden']
 
 describe('buildSandboxArgs', () => {
   it('러너 폴더와 보호 경로를 읽기 전용으로 덮고, 잡 폴더만 다시 연다', () => {
@@ -71,7 +74,8 @@ describe('buildSandboxArgs', () => {
     const ro = []
     for (let i = 0; i < args.length; i++) if (args[i] === '--ro-bind-try') ro.push(i)
     const roAt = (dir) => ro.find((i) => args[i + 1] === dir && args[i + 2] === dir)
-    for (const dir of SYSTEM_READONLY_DIRS) assert.ok(roAt(dir) !== undefined, dir)
+    // 링크(/bin 등)는 가리키는 실제 폴더로 덮는다
+    for (const dir of SYSTEM_READONLY_DIRS) assert.ok(roAt(mountTarget(dir)) !== undefined, dir)
     assert.ok(roAt('/opt') > args.indexOf('/workspace'), '부모 사슬(쓰기 다시 붙이기) 뒤')
     assert.ok(roAt('/opt') < roAt('/opt/agent-runner'), '러너 폴더 덮기 앞')
   })
@@ -92,6 +96,35 @@ describe('buildSandboxArgs', () => {
     const binds = []
     for (let i = 0; i < args.length; i++) if (args[i] === '--bind-try') binds.push(args[i + 1])
     assert.ok(binds.includes('/workspace/.daiops'))
+  })
+
+  // 12-16: / 가 쓰기면 최상위 링크를 바꿔치기해 감싸기 밖 실행을 심을 수 있었다
+  it('/ 는 맨 끝에서 읽기 전용으로, 최상위 폴더는 그 전에 쓰기로 다시 붙인다. dev, proc, sys 는 빼고', () => {
+    const args = buildSandboxArgs({ protectedPaths: [SKILLS], mountProc: false })
+    assert.deepEqual(args.slice(-3), ['--remount-ro', '/', '--'])
+    const dirs = rootDirs()
+    assert.ok(dirs.includes('/tmp') && dirs.includes('/var'))
+    for (const d of ['/dev', '/proc', '/sys']) assert.ok(!dirs.includes(d), d)
+    const firstRo = args.indexOf('--ro-bind-try')
+    for (const d of dirs) assert.ok(args.indexOf(d) > 0 && args.indexOf(d) < firstRo, d)
+  })
+
+  // bubblewrap 0.12 부터 링크 위 마운트는 실패하고, 그러면 감싼 셸이 아예 안 뜬다
+  it('링크는 실제 경로로 덮고, 끊긴 링크와 / 를 가리키는 링크는 뺀다', async () => {
+    const { mkdtempSync, mkdirSync: mk, symlinkSync, realpathSync } = await import('node:fs')
+    const os = await import('node:os')
+    const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'links-')))
+    const at = (n) => path.join(root, n)
+    mk(at('real')); mk(at('proc'))
+    symlinkSync('real', at('link')); symlinkSync('nowhere', at('dangling')); symlinkSync('/', at('toroot'))
+    assert.equal(mountTarget(at('link')), at('real'))
+    assert.equal(mountTarget(at('dangling')), null)
+    assert.equal(mountTarget(at('toroot')), null)
+    assert.equal(mountTarget(at('missing')), at('missing'))
+    assert.deepEqual(rootDirs(root), [at('real')])
+    const args = buildSandboxArgs({ protectedPaths: [at('link'), at('dangling'), at('toroot')] })
+    assert.ok(args.join(' ').includes(`--ro-bind-try ${at('real')} ${at('real')}`))
+    for (const n of ['link', 'dangling', 'toroot']) assert.ok(!args.includes(at(n)), n)
   })
 
   it('ancestorsOf 는 얕은 것부터, 대상 자신과 / 는 빼고', () => {
@@ -128,7 +161,7 @@ describe('runSelfCheck', () => {
     assert.equal(calls[0].file, '/usr/bin/bwrap')
   })
 
-  for (const [name, bad] of [['protected', 'written'], ['umount', 'done'], ['runnerPid', 'visible'], ['tmp', 'blocked'], ['bwrapDir', 'written'], ['etc', 'written'], ['dpkgState', 'written'], ['rootHome', 'written'], ['home', 'same']]) {
+  for (const [name, bad] of [['protected', 'written'], ['umount', 'done'], ['runnerPid', 'visible'], ['tmp', 'blocked'], ['bwrapDir', 'written'], ['usrBin', 'written'], ['rootDir', 'written'], ['etc', 'written'], ['dpkgState', 'written'], ['rootHome', 'written'], ['home', 'same']]) {
     it(`${name}=${bad} 이면 실패하고 사유에 남긴다`, () => {
       const lines = PASS_LINES.map((l) => (l.startsWith(`${name}=`) ? `${name}=${bad}` : l))
       const r = runSelfCheck('/usr/bin/bwrap', { spawn: fakeSpawn(lines).spawn, runnerPid: 4242, protectedDir: '/tmp' })
@@ -257,11 +290,62 @@ describe('initToolSandbox, wrapToolSpawn', () => {
 
   it('/proc 문구가 아닌 실패는 다시 하지 않는다', () => {
     let n = 0
-    const s = initToolSandbox({ exists: () => true, spawn: () => { n++; return { status: 1, stdout: '', stderr: 'bwrap: pivot_root: Operation not permitted' } } })
+    const s = initToolSandbox({ exists: (p) => p === '/usr/bin/bwrap', spawn: () => { n++; return { status: 1, stdout: '', stderr: 'bwrap: pivot_root: Operation not permitted' } } })
     assert.equal(s.enabled, false)
     assert.equal(n, 1)
     assert.equal(isProcMountFailure('감싼 셸 실행 실패: exit 1 ' + PROC_FAIL), true)
     assert.equal(isProcMountFailure('bwrap: pivot_root: Operation not permitted'), false)
+    // 12-16 Daytona 실측 문구 둘
+    assert.equal(isProcMountFailure("bwrap: Can't mount proc on /proc: Invalid argument"), true)
+    assert.equal(isProcMountFailure("bwrap: Can't mount proc on /newroot/proc: No such file or directory"), true)
+    assert.equal(isProcMountFailure("bwrap: Can't bind mount /proc on /proc: Unable to mount source on destination: Invalid argument"), false)
+  })
+
+  const passFor = (wanted) => {
+    const files = []
+    const spawn = (file) => {
+      files.push(file)
+      if (file !== wanted) return { status: 1, stdout: '', stderr: 'bwrap: Unable to remount destination "/newroot" with correct flags: Invalid argument' }
+      return { status: 0, stdout: PASS_LINES.map((l) => (l.startsWith('runnerPid=') && process.pid <= 10 ? 'runnerPid=skipped' : l)).join('\n'), stderr: '' }
+    }
+    return { spawn, files }
+  }
+  it('묶음에 실은 bubblewrap 을 먼저 쓰고, 통과하면 이미지의 것은 보지 않는다', () => {
+    const { spawn, files } = passFor(BUNDLED_BWRAP)
+    const s = initToolSandbox({ exists: () => true, spawn })
+    assert.equal(s.enabled, true, s.reason)
+    assert.deepEqual(files, [BUNDLED_BWRAP])
+    assert.equal(wrapToolSpawn(plain).file, BUNDLED_BWRAP)
+  })
+  it('실은 것이 점검에 실패하면 이미지의 것으로 다시 점검한다', () => {
+    const { spawn, files } = passFor('/usr/bin/bwrap')
+    const s = initToolSandbox({ exists: () => true, spawn })
+    assert.equal(s.enabled, true, s.reason)
+    assert.deepEqual(files, [BUNDLED_BWRAP, '/usr/bin/bwrap'])
+    assert.equal(s.bwrap, '/usr/bin/bwrap')
+    assert.equal(s.reason, null)
+  })
+  it('둘 다 실패하면 막고 사유에 둘 다 남긴다', () => {
+    const s = initToolSandbox({ exists: () => true, spawn: passFor('없음').spawn })
+    assert.equal(s.blocking, true)
+    assert.ok(s.reason.includes(BUNDLED_BWRAP) && s.reason.includes('/usr/bin/bwrap:'), s.reason)
+  })
+  it('이미지에 bubblewrap 이 없으면 실은 것이 있어도 종전대로 감싸지 않는다', () => {
+    const s = initToolSandbox({ exists: (p) => p === BUNDLED_BWRAP, spawn: passFor(BUNDLED_BWRAP).spawn })
+    assert.equal(s.enabled, false)
+    assert.equal(s.blocking, false)
+  })
+
+  it('실은 실행 파일은 SHA256SUMS 와 같고 실행 권한이 있다(x64, arm64)', async () => {
+    const { readFileSync, statSync } = await import('node:fs')
+    const { createHash } = await import('node:crypto')
+    const dir = path.dirname(BUNDLED_BWRAP)
+    const sums = readFileSync(path.join(dir, 'SHA256SUMS'), 'utf8').trim().split('\n').map((l) => l.split(/\s+/))
+    assert.deepEqual(sums.map(([, f]) => f).sort(), ['bwrap-arm64', 'bwrap-x64'])
+    for (const [sum, f] of sums) {
+      assert.equal(createHash('sha256').update(readFileSync(path.join(dir, f))).digest('hex'), sum, f)
+      assert.ok(statSync(path.join(dir, f)).mode & 0o100, `${f} 실행 권한`)
+    }
   })
 
   // 대표 결정 11-26: bubblewrap 이 있는데 점검이 실패하면(고장) 터미널을 막는다. 없으면(옛 샌드박스) 그대로 돈다

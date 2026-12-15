@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+> **배포 순서**: 순서 제약 없음. 미리보기에서 `/health.toolSandbox` 의 `enabled` true, `bwrap` 이 `tools/bwrap/` 아래인지,
+> `selfCheck` 의 `rootDir` blocked 를 본다.
+
+### Fixed
+- **Daytona 에서 터미널 명령이 모두 거절되던 문제**: 호스트가 새 user namespace 안의 remount 를 거절해(EINVAL) bubblewrap 0.8.0 으로는
+  감싼 셸이 뜨지 않았다. `mount_setattr()` 를 쓰는 bubblewrap 0.13.1(정적, x64, arm64)을 `tools/bwrap/` 에 싣고 먼저 쓴다.
+  점검을 통과하지 못하면 이미지의 것으로 다시 점검한다. 이미지에 bubblewrap 이 없는 옛 샌드박스는 종전대로 감싸지 않는다
+- 새 `/proc` 붙이기 실패 문구 둘(`/proc` 자리, `No such file or directory`)도 알아보고 `--proc` 없이 다시 점검한다
+- 덮을 자리가 링크면 실제 경로로 덮는다(bubblewrap 0.12 부터 링크 위 마운트는 실패한다)
+
+### Security
+- **감싼 셸에서 `/` 자체를 읽기 전용으로**. 최상위 링크(`/bin`, `/lib`, `/lib64`)를 감싼 셸이 바꿔치기할 수 있었고 감싸기 밖에서도 바뀌었다.
+  최상위 폴더는 다시 붙여 종전처럼 쓸 수 있다. 감싼 셸이 `/` 바로 아래에 새 폴더나 파일을 만들 수는 없다
+- 부팅 점검에 `rootDir`, `usrBin` 항목
+
 ## [0.43.0] - 2026-11-27
 
 > **배포 순서**: 러너가 먼저 가도 된다. 도구는 클라우드가 `policy.approvedSystemPackages` 를 보낼 때만 보인다. 제거는 이미지에

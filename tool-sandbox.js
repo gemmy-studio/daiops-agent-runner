@@ -16,7 +16,7 @@
  *
  * ## 무엇을 하나
  *
- *  - `/` 는 그대로 쓰기로 두고(지금 도구가 쓰는 곳을 깨지 않는다) 러너 폴더, 러너 상태, 보호 경로만 읽기 전용으로 덮는다.
+ *  - 최상위 폴더는 쓰기로 두고(지금 도구가 쓰는 곳을 깨지 않는다) `/` 자체(최상위 링크가 있는 자리), 러너 폴더, 러너 상태, 보호 경로만 읽기 전용으로 덮는다.
  *    러너 상태 안의 잡 폴더(`jobs/`)는 백그라운드 잡이 로그와 종료 코드를 써야 해 다시 쓰기로 연다.
  *  - user, pid namespace 를 새로 만들고 권한을 모두 내린다(`--cap-drop ALL`). 그래서 덮은 마운트를 풀 수 없고
  *    (umount, remount 에 CAP_SYS_ADMIN 필요), 러너 프로세스가 보이지 않는다(kill, /proc/<pid>/mem 불가).
@@ -37,16 +37,26 @@
  * 점검한다. 그때 감싼 셸은 `--bind / /` 로 따라온 바깥 /proc 를 보아 러너의 번호, 명령줄은 보이지만, 메모리와 환경 변수는
  * user namespace 밖이라 읽히지 않고(ptrace 권한), 신호는 pid namespace 가 달라 닿지 않는다. 이 둘을 점검에 넣었다.
  *
+ * ## remount 를 거절하는 환경 (2026-12-16, 0.44.0)
+ *
+ * 12월 중순 Daytona 호스트(sysbox 0.7.2 계열로 보임)는 새 user namespace 안의 mount(MS_REMOUNT)를 EINVAL 로 거절했다. 이미지의
+ * bubblewrap 0.8.0(Debian 12)은 bind 마다 remount 하므로 감싼 셸이 아예 뜨지 않았다. bubblewrap 0.13 부터는 mount_setattr() 를 쓰고
+ * 같은 호스트에서 된다(직원 샌드박스 실측). 그래서 0.13.1 을 러너 묶음(`tools/bwrap/`)에 싣고 먼저 쓴다. 점검을 통과하지 못하면 이미지의 것으로
+ * 다시 점검한다.
+ *
  * ## 알려진 한계
  *
  *  - 없는 보호 **파일**(예: 아직 없는 persona_overrides.yaml)은 덮을 자리가 없어 감싼 셸이 새로 만들 수 있다.
  *    보호 **폴더**는 감싸기 전에 만들어 둔다. 파일은 명령 문자열 판정이 계속 본다.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, renameSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, renameSync } from 'node:fs'
 import { resolveJobsDir, resolveJobsMetaDir } from './job-keepalive.js'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
+/** 러너 묶음에 실은 bubblewrap(위 「remount 를 거절하는 환경」). 파일 이름은 process.arch(x64, arm64) */
+export const BUNDLED_BWRAP = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools', 'bwrap', `bwrap-${process.arch}`)
 const BWRAP_CANDIDATES = ['/usr/bin/bwrap', '/bin/bwrap']
 /** 러너 프로그램(구운 판)과 러너 상태(로그, 이벤트 버퍼, 감시 스크립트, 판 올림 사본). 예외 없이 읽기 전용 */
 export const RUNNER_READONLY_DIRS = ['/opt/agent-runner', '/workspace/.agent-runner']
@@ -83,6 +93,8 @@ export const WRAPPED_HOME = '/workspace/.home'
 export const ROOT_NODE_MODULES = '/node_modules'
 /** bwrap 이 --proc 때 읽기 전용으로 덮는 곳(bubblewrap cover_proc_dirs). 바깥 /proc 를 쓸 때 직접 덮는다 */
 export const PROC_COVER_DIRS = ['/proc/sys', '/proc/sysrq-trigger', '/proc/irq', '/proc/bus']
+/** 최상위에서 다시 붙이지 않는 곳. /dev 는 `--dev` 가 새로 만들고, sysbox 는 /proc 를 따로 bind 하면 EINVAL 이다(12-16 실측) */
+const ROOT_REBIND_SKIP = new Set(['dev', 'proc', 'sys'])
 /** 백그라운드 잡 로그와 종료 코드(`tools/bash.js`). 러너 상태 안이지만 잡이 써야 한다 */
 const JOBS_DIR = resolveJobsDir
 
@@ -101,6 +113,30 @@ const state = {
 let initialized = false
 
 /**
+ * `/` 바로 아래의 진짜 폴더(링크, 파일 제외). `/` 를 읽기 전용으로 바꿔도 이 폴더들은 쓰기로 남게 다시 붙인다.
+ * @param {string} [root]
+ */
+export function rootDirs(root = '/') {
+  return readdirSync(root, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && !ROOT_REBIND_SKIP.has(e.name))
+    .map((e) => path.join(root, e.name))
+    .sort()
+}
+
+/**
+ * 덮을 자리의 실제 경로. bubblewrap 0.12 부터 링크 위에 마운트하면 실패해 셸 전체가 안 뜬다(Debian 12 의 /bin, /lib 이 링크).
+ * 없는 경로는 그대로 돌려주고(`--*-bind-try` 가 건너뛴다), 가리키는 곳이 없거나 `/` 인 링크는 null.
+ */
+export function mountTarget(p) {
+  try {
+    const real = realpathSync(p)
+    return real === '/' ? null : real
+  } catch {
+    try { return lstatSync(p).isSymbolicLink() ? null : p } catch { return p }
+  }
+}
+
+/**
  * 감싸기 인자. `background` 는 러너가 다시 떠도 살아야 해 `--die-with-parent` 를 붙이지 않는다
  * (백그라운드 잡은 keepalive 로 러너보다 오래 산다. 끝낼 때는 KillShell 이 프로세스 그룹에 신호를 보낸다).
  * `mountProc` 가 false 면 새 /proc 를 붙이지 않고 `--bind / /` 로 따라온 바깥 /proc 를 그대로 쓴다(아래 initToolSandbox).
@@ -117,28 +153,35 @@ export function buildSandboxArgs({ protectedPaths = [], background = false, moun
     '--setenv', 'HOME', WRAPPED_HOME,
   ]
   if (!background) args.push('--die-with-parent')
+  const bind = (flag, dir) => {
+    const target = mountTarget(dir)
+    if (target) args.push(flag, target, target)
+  }
+  // `/` 는 맨 끝에서 읽기 전용으로 바꾼다. 쓰기로 두면 최상위 링크(/bin, /lib, /lib64)는 마운트 지점이 아니라서 감싼 셸이 옮기고 새로
+  // 만들 수 있었고, 감싸기 밖 root 프로세스가 그것을 따라갔다(12-16 로컬 실측). 폴더는 먼저 다시 붙여 지금처럼 쓰기로 둔다
+  for (const dir of rootDirs()) args.push('--bind-try', dir, dir)
   const protectedTargets = protectedPaths
     .map((p) => String(p).replace(/\/+$/, ''))
     .filter((t) => t.startsWith('/') && !t.split('/').includes('..'))
   // 덮은 폴더 자체는 옮길 수 없지만(EBUSY) 그 부모는 옮겨진다. 부모를 옮기고 같은 이름으로 새로 만들면 밖(러너, 앱)은
   // 가짜를 본다(보안 검토 11-26 「가」). 부모 사슬을 제자리에 다시 붙여(쓰기 그대로) 마운트 지점으로 만들면 옮기기가 EBUSY 다.
   // 권한을 모두 내린 user namespace 라 감싼 셸은 이 마운트를 풀지 못한다. 얕은 것부터 붙인다(나중 마운트가 위에 얹힌다)
-  for (const dir of ancestorsOf([...RUNNER_READONLY_DIRS, ...APP_STAGING_DIRS, ...protectedTargets])) args.push('--bind-try', dir, dir)
+  for (const dir of ancestorsOf([...RUNNER_READONLY_DIRS, ...APP_STAGING_DIRS, ...protectedTargets])) bind('--bind-try', dir)
   // 시스템 폴더는 부모 사슬 다음, 러너 폴더보다 먼저. /opt 를 덮은 뒤 /opt/agent-runner 를 다시 덮어도 같은 읽기 전용이다
-  for (const dir of SYSTEM_READONLY_DIRS) args.push('--ro-bind-try', dir, dir)
-  for (const dir of PACKAGE_STATE_DIRS) args.push('--ro-bind-try', dir, dir)
-  args.push('--ro-bind-try', '/root', '/root')
-  args.push('--ro-bind-try', ROOT_NODE_MODULES, ROOT_NODE_MODULES)
-  for (const dir of RUNNER_READONLY_DIRS) args.push('--ro-bind-try', dir, dir)
-  for (const dir of APP_STAGING_DIRS) args.push('--ro-bind-try', dir, dir)
+  for (const dir of SYSTEM_READONLY_DIRS) bind('--ro-bind-try', dir)
+  for (const dir of PACKAGE_STATE_DIRS) bind('--ro-bind-try', dir)
+  bind('--ro-bind-try', '/root')
+  bind('--ro-bind-try', ROOT_NODE_MODULES)
+  for (const dir of RUNNER_READONLY_DIRS) bind('--ro-bind-try', dir)
+  for (const dir of APP_STAGING_DIRS) bind('--ro-bind-try', dir)
   // 나중 마운트가 이긴다: 잡 폴더만 다시 쓰기로 연다. 잡 메타는 러너 상태(읽기 전용) 쪽 jobs-meta 에 있다
-  const jobs = JOBS_DIR()
-  args.push('--bind-try', jobs, jobs)
-  for (const target of protectedTargets) args.push('--ro-bind-try', target, target)
+  bind('--bind-try', JOBS_DIR())
+  for (const target of protectedTargets) bind('--ro-bind-try', target)
   // --proc 가 하던 덮기(bwrap cover_proc_dirs)가 바깥 /proc 를 쓸 때는 빠진다. 감싼 셸의 uid 0 은 바깥 root 와 같은 번호라
   // sysctl 쓰기 판정을 통과할 수 있으므로 같은 넷을 읽기 전용으로 덮는다(보안 세션 11-26 재확인 A)
   if (!mountProc) for (const p of PROC_COVER_DIRS) args.push('--ro-bind-try', p, p)
-  args.push('--')
+  // 이 뒤로는 새 마운트 자리를 만들 수 없다. 늘 마지막
+  args.push('--remount-ro', '/', '--')
   return args
 }
 
@@ -186,7 +229,10 @@ export function runSelfCheck(bwrap, { spawn = spawnSync, protectedDir = '/worksp
     ['jobsMeta', `${jobsMetaDir}/${tag}`],
     // bwrap 이 든 폴더와 /etc 에 새 파일을 만들 수 있으면 bwrap 바꿔치기, ld.so.preload 로 감싸기를 벗어난다(6-4 (2))
     ['bwrapDir', `${path.dirname(bwrap)}/${tag}`],
+    ['usrBin', `/usr/bin/${tag}`],
     ['etc', `/etc/${tag}`],
+    // `/` 에 쓸 수 있으면 최상위 링크(/bin, /lib64)를 바꿔치기할 수 있다. 링크를 실제로 옮겨 보지는 않는다(실패하면 직원 컴퓨터가 깨진다)
+    ['rootDir', `/${tag}`],
     // 감싸기 밖 bash, python 이 읽는 곳(10절)
     ['rootHome', `/root/${tag}`],
     ['appStaging', `${APP_STAGING_DIRS[0]}/${tag}`],
@@ -270,23 +316,32 @@ export function initToolSandbox(deps = {}) {
     state.reason = 'AGENT_RUNNER_TOOL_SANDBOX=off'
     return state
   }
-  state.bwrap = BWRAP_CANDIDATES.find((p) => exists(p)) ?? null
-  if (!state.bwrap) {
+  const system = BWRAP_CANDIDATES.find((p) => exists(p)) ?? null
+  // 이미지에 bubblewrap 이 없는 옛 샌드박스는 실은 것이 있어도 켜지 않는다(재구성 전까지 종전대로)
+  if (!system) {
     state.reason = 'bubblewrap 없음(샌드박스 이미지에 bubblewrap 이 들어 있어야 한다)'
     return state
   }
   ensureProtectedDirs(['/workspace/.daiops/skills/'])
-  let check = runSelfCheck(state.bwrap, { spawn: deps.spawn, mountProc: true })
-  // 컨테이너가 새 /proc 붙이기를 막는 환경이 있다(11-26 Daytona 미리보기 「Can't mount proc on /newroot/proc: Invalid
-  // argument」). Codex linux-sandbox 도 같은 문구를 보면 --proc 없이 다시 한다(linux_run_main.rs is_proc_mount_failure).
-  // 그때는 바깥 /proc 가 보이므로 러너 메모리, 환경 변수가 읽히지 않는지까지 점검해야 켠다
-  if (!check.pass && isProcMountFailure(check.reason)) {
-    state.mountProc = false
-    check = runSelfCheck(state.bwrap, { spawn: deps.spawn, mountProc: false })
+  let check
+  const failures = []
+  for (const bwrap of [BUNDLED_BWRAP, system].filter((p) => exists(p))) {
+    state.bwrap = bwrap
+    state.mountProc = true
+    check = runSelfCheck(bwrap, { spawn: deps.spawn, mountProc: true })
+    // 컨테이너가 새 /proc 붙이기를 막는 환경이 있다(11-26 Daytona 미리보기 「Can't mount proc on /newroot/proc: Invalid
+    // argument」). Codex linux-sandbox 도 같은 문구를 보면 --proc 없이 다시 한다(linux_run_main.rs is_proc_mount_failure).
+    // 그때는 바깥 /proc 가 보이므로 러너 메모리, 환경 변수가 읽히지 않는지까지 점검해야 켠다
+    if (!check.pass && isProcMountFailure(check.reason)) {
+      state.mountProc = false
+      check = runSelfCheck(bwrap, { spawn: deps.spawn, mountProc: false })
+    }
+    if (check.pass) break
+    failures.push(`${bwrap}: ${check.reason}`)
   }
   state.selfCheck = check.result
   if (!check.pass) {
-    state.reason = check.reason
+    state.reason = failures.join(' | ')
     // bubblewrap 은 있는데 감싸기가 서지 않는다 = 고장. 감싸지 않고 돌리면 러너와 업무 방식 파일이 다시 열리므로 막는다.
     // bubblewrap 이 없는 옛 샌드박스(위)는 재구성 전까지 그대로 돈다(옛 직원 전부가 멈추지 않게)
     state.blocking = true
@@ -297,11 +352,12 @@ export function initToolSandbox(deps = {}) {
   return state
 }
 
-/** bwrap 이 새 /proc 를 못 붙였다는 문구인가(Codex 와 같은 판정) */
+/**
+ * bwrap 이 새 /proc 를 못 붙였다는 문구인가(Codex 와 같은 판정). 0.13 은 자리를 `/proc` 로, 그 전은 `/newroot/proc` 로 적는다.
+ * 12-16 Daytona 에서는 user namespace 없이 돌릴 때 「No such file or directory」도 나왔다
+ */
 export function isProcMountFailure(reason) {
-  const t = String(reason ?? '')
-  return t.includes("Can't mount proc") && t.includes('/newroot/proc')
-    && (t.includes('Invalid argument') || t.includes('Operation not permitted') || t.includes('Permission denied'))
+  return /Can't mount proc on (\/newroot)?\/proc: (Invalid argument|Operation not permitted|Permission denied|No such file or directory)/.test(String(reason ?? ''))
 }
 
 /**
