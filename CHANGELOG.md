@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-16
+
 > **배포 순서**: 순서 제약 없음. 미리보기에서 `/health.toolSandbox` 의 `enabled` true, `bwrap` 이 `tools/bwrap/` 아래인지,
 > `selfCheck` 의 `rootDir` blocked 를 본다.
 
