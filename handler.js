@@ -8,6 +8,7 @@
 
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { statSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { ApprovalManager } from './approval-manager.js'
 import { REQUEST_SECRET_TOOL, isValidSecretKey, isReservedKey, normalizeAllowedHosts } from './tools/request-secret.js'
@@ -834,6 +835,102 @@ function bashProtectedWriteTarget(command, { cwd = '/workspace', protectedPaths 
  * 정식 도구로만 고쳐 세 칸 판정을 반드시 거친다(GitHub 보호 브랜치 · Claude Code 보호 파일과 같은 「자원에서 지킨다」).
  * @returns {null | { kind: 'deny', reason: 'protected-path', toolName: string, commandSummary: string }}
  */
+// ── 인재 결과물 전 확인(talent gates, 0.45.0) ─────────────────────────────────────
+// 인재 설정(daiops.yaml `gates`)이 「이 명령 전에 이 파일, 폴더가 있어야 한다」를 적으면 클라우드가 정책 칸
+// `talentGates` 로 싣고, 여기서 Bash 실행 직전에 본다. 빠졌으면 결재 없이 거절하고 무엇을 먼저 하라는 문장을
+// 모델에게 돌려준다(Claude Code PreToolUse 훅의 「실행 직전 차단 + 이유 문장」). 목적은 잊은 단계를 막는 것이지
+// 악의 우회를 막는 것이 아니다: 못 푸는 경로(변수, 치환)는 막지 않는다. 칸이 없으면 종전과 같다.
+// 계획: 아카이브 3-t2-talent/261220-plan-talent-deliverable-gates.md
+export const TALENT_GATE_LIMITS = Object.freeze({ gates: 8, pattern: 200, requires: 4 })
+
+const defaultGateFs = { statSync, readdirSync }
+
+/** 비어 있지 않은 파일(`file`) 또는 비어 있지 않은 폴더(`dir`)인지 */
+function pathHasContent(p, kind, fsImpl) {
+  try {
+    const st = fsImpl.statSync(p)
+    if (kind === 'dir') return st.isDirectory() && fsImpl.readdirSync(p).length > 0
+    return st.isFile() && st.size > 0
+  } catch {
+    return false
+  }
+}
+
+function isDirectoryAt(p, fsImpl) {
+  try { return fsImpl.statSync(p).isDirectory() } catch { return false }
+}
+
+/**
+ * Bash 명령이 걸리는 인재 게이트 중 처음으로 조건이 빠진 것.
+ * 명령을 단순 명령으로 쪼개 `cd` 를 따라가고, 앞붙이(env, sudo 등)를 뗀 「명령 이름 + 인자」에 `before` 정규식을 댄다.
+ * 기준 폴더는 그 조각의 작업 폴더다. `root: 'arg-dir'` 이면 인자 중 처음으로 실제 폴더인 것을 기준으로 삼는다
+ * (`hyperframes render ./my-video` 처럼 프로젝트 폴더를 인자로 받는 명령).
+ * @returns {null | { gate: object, missing: string[], root: string }}
+ */
+export function talentGateMiss(gates, command, { cwd = '/workspace', fsImpl = defaultGateFs } = {}) {
+  if (!Array.isArray(gates) || gates.length === 0) return null
+  const usable = []
+  for (const g of gates.slice(0, TALENT_GATE_LIMITS.gates)) {
+    if (!g || typeof g.before !== 'string' || g.before.length === 0 || g.before.length > TALENT_GATE_LIMITS.pattern) continue
+    if (!Array.isArray(g.requires) || g.requires.length === 0) continue
+    try { usable.push({ g, re: new RegExp(g.before) }) } catch { /* 클라우드 심사가 거른다. 여기서는 건너뛴다 */ }
+  }
+  if (usable.length === 0) return null
+  const tokens = tokenizeShell(String(command ?? ''))
+  let dir = cwd
+  let words = []
+  let miss = null
+  const check = () => {
+    if (words[0] === 'cd') {
+      dir = words[1] ? resolveShellPath(words[1], dir) : cwd
+    } else if (words.length > 0 && !miss) {
+      const { cmd, args } = commandWords(words)
+      const line = [cmd, ...args].join(' ')
+      for (const { g, re } of usable) {
+        if (!re.test(line)) continue
+        let root = dir
+        if (g.root === 'arg-dir') {
+          const hit = args.find((a) => !a.startsWith('-') && !/[$`]/.test(a) && isDirectoryAt(resolveShellPath(a, dir), fsImpl))
+          if (hit) root = resolveShellPath(hit, dir)
+        }
+        const missing = []
+        for (const r of g.requires.slice(0, TALENT_GATE_LIMITS.requires)) {
+          const kind = typeof r?.dir === 'string' ? 'dir' : typeof r?.file === 'string' ? 'file' : null
+          if (!kind) continue
+          const rel = r[kind]
+          if (/[$`]/.test(rel)) continue
+          if (!pathHasContent(resolveShellPath(rel, root), kind, fsImpl)) missing.push(rel)
+        }
+        if (missing.length > 0) { miss = { gate: g, missing, root }; break }
+      }
+    }
+    words = []
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]
+    if (t.op === ';') { check(); continue }
+    if (t.op === '>' || t.op === '>>') { i++; continue }
+    words.push(t.word)
+  }
+  check()
+  return miss
+}
+
+/** 막힌 게이트의 문장. 모델이 읽고 빠진 단계를 하러 간다 */
+function talentGateGuidance({ gate, missing, root }) {
+  const who = typeof gate.talent === 'string' && gate.talent ? ` (${gate.talent})` : ''
+  const id = typeof gate.id === 'string' ? gate.id : 'gate'
+  const extra = typeof gate.message === 'string' && gate.message.trim() ? ` ${gate.message.trim().slice(0, 600)}` : ''
+  return `Blocked by talent gate "${id}"${who}: missing or empty ${missing.join(', ')} in ${root}.${extra} Retrying as is will be blocked again: do the missing step first, then retry the command.`
+}
+
+function guardTalentGates(policy, toolName, input) {
+  if (toolName !== 'Bash') return null
+  const miss = talentGateMiss(policy?.talentGates, input?.command, { cwd: policy?.sandboxRoot || '/workspace' })
+  if (!miss) return null
+  return { kind: 'deny', reason: 'talent-gate', toolName, commandSummary: summarizeToolInput(toolName, input), guidance: talentGateGuidance(miss) }
+}
+
 /** 파일을 쓰는 내장 도구. MultiEdit 도 같은 `file_path` 를 받는다 */
 const FILE_WRITE_TOOL_NAMES = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 
@@ -1136,6 +1233,8 @@ export const DENY_GUIDANCE_EN = {
     'The command was blocked as unsafe. A narrower command may be allowed, but do not retry this one as written.',
   'report-only':
     'This action is outside the delegated scope for this run. Do not retry. Summarize what you would have done instead.',
+  'talent-gate':
+    'A step this talent requires before this command has not been done yet. Retrying as is will be blocked again. Do that step first, then retry the command.',
   'protected-path':
     'Skill, instruction and persona files can only be changed through the skill tools (skill_create, skill_patch) or remember, revise and forget. Do not retry with another shell command. Use those tools, or report the change you wanted to make.',
   'repeat-failure':
@@ -1286,6 +1385,10 @@ export function evaluatePolicy(policy, toolName, input, hasUiChannel, toolMeta) 
   // 거버넌스 경로 쓰기 — 전권·샌드박스 자유 쓰기보다 먼저 본다(감사 A-601).
   const protectedWrite = guardProtectedHarnessWrite(policy, toolName, input)
   if (protectedWrite) return protectedWrite
+
+  // 인재 결과물 전 확인 — 전권(security 'full')이어도 본다. 결재가 아니라 「먼저 할 일」 안내라서다.
+  const talentGate = guardTalentGates(policy, toolName, input)
+  if (talentGate) return talentGate
 
   if (security === 'full') {
     return { kind: 'allow', reason: 'full' }
@@ -1890,7 +1993,7 @@ export async function handleChat(rawParams, res, req) {
         })
         // 코드(`decision.reason`)와 문장을 함께 준다 — 코드는 기계가 분기하는 안정 계약이고
         // 문장은 모델이 다음 행동을 정하는 근거다. 한쪽만 주면 둘 다 못 한다.
-        const guidance = (decision.pathKind && PROTECTED_PATH_GUIDANCE_EN[decision.pathKind]) ?? DENY_GUIDANCE_EN[decision.reason] ?? 'Retrying the same call is unlikely to help. Report what you could not do.'
+        const guidance = decision.guidance ?? (decision.pathKind && PROTECTED_PATH_GUIDANCE_EN[decision.pathKind]) ?? DENY_GUIDANCE_EN[decision.reason] ?? 'Retrying the same call is unlikely to help. Report what you could not do.'
         return {
           behavior: 'deny',
           message: `Tool '${toolName}' was not run (policy: ${decision.reason}). ${guidance}`,

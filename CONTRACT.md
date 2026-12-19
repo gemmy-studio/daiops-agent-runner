@@ -171,6 +171,17 @@ Response: SSE stream. event 종류는 `event-buffer.js` / cloud `sdk-event-mappe
   를 키 정렬 JSON 으로 적어 sha256. 공용 시험 자료 `test-fixtures/mcp-tool-fingerprint-vectors.json` 은 클라우드
   `src/lib/security/__tests__/fixtures/` 의 같은 파일을 복사한 것이다. **한쪽을 고치면 다른 쪽도 같은 판에서 고치고 자료를 다시 복사한다**
 
+#### 인재 결과물 전 확인 (0.45.0)
+
+- `policy.talentGates`: 배열일 때만 본다. 원소는 `{ id, talent?, before, root?, requires, message? }`. 클라우드가 채용한 인재의
+  `daiops.yaml` `gates` 를 모아 싣는다. 칸이 없으면 종전과 같다
+- Bash 명령을 단순 명령으로 쪼개 `cd` 를 따라가고, 앞붙이(env, sudo, 변수 대입)를 뗀 「명령 이름 + 인자」가 `before`(정규식,
+  200자 이하)에 맞으면 `requires`(4개까지, `{ file }` 은 비어 있지 않은 파일, `{ dir }` 은 비어 있지 않은 폴더)를 그 조각의
+  작업 폴더 기준으로 본다. `root: 'arg-dir'` 이면 인자 중 처음으로 실제 폴더인 것이 기준이다. 게이트는 8개까지 읽는다
+- 빠졌으면 `deny`, `reason: 'talent-gate'`. 전권(`security: 'full'`)이어도 본다. 결재로 올리지 않는다. 모델에게 가는 문장은
+  `decision.guidance`(게이트 id, 인재, 빠진 경로, `message` 600자)다
+- 못 푸는 경로(변수, 명령 치환)와 잘못된 정규식은 막지 않는다. 목적은 잊은 단계를 막는 것이고 우회 방지가 아니다
+
 #### OS 꾸러미 설치, 제거 (0.42.0, 0.43.0)
 
 - `policy.approvedSystemPackages`: string[] 이 **배열로 올 때만** `InstallSystemPackage` · `RemoveSystemPackage` 가 보인다. 그 직원이
