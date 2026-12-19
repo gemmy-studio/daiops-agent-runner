@@ -40,7 +40,17 @@ export function renderIntegrationsEnv(placeholderByKey) {
  * @param {{ proxyOrigin: string, workspaceId: string, token: string, fetchFn?: typeof fetch }} opts
  * @returns {Promise<Array<{key:string, value:string, allowedHosts:string[]}>>}
  */
-export async function fetchMaterializedSecrets({ proxyOrigin, workspaceId, token, fetchFn }) {
+export async function fetchMaterializedSecrets(opts) {
+  return (await fetchMaterialized(opts)).secrets
+}
+
+/**
+ * materialize 응답 전체: 시크릿과 바깥 통신 허용 목록(`egress`, ADR 42 2단계).
+ * 옛 cloud 는 `egress` 를 주지 않는다. 그때는 `null` 이고 프록시는 관측만 한다.
+ * @param {{ proxyOrigin: string, workspaceId: string, token: string, fetchFn?: typeof fetch }} opts
+ * @returns {Promise<{ secrets: Array<{key:string, value:string, allowedHosts:string[]}>, egress: { mode?: string, allowHosts?: string[] } | null }>}
+ */
+export async function fetchMaterialized({ proxyOrigin, workspaceId, token, fetchFn }) {
   const doFetch = fetchFn ?? globalThis.fetch
   const url = proxyOrigin.replace(/\/+$/, '') + MATERIALIZE_PATH
   const res = await doFetch(url, {
@@ -55,7 +65,11 @@ export async function fetchMaterializedSecrets({ proxyOrigin, workspaceId, token
   }
   const json = await res.json()
   const secrets = json?.data?.secrets
-  return Array.isArray(secrets) ? secrets : []
+  const egress = json?.data?.egress
+  return {
+    secrets: Array.isArray(secrets) ? secrets : [],
+    egress: egress && typeof egress === 'object' ? egress : null,
+  }
 }
 
 /**
@@ -72,7 +86,7 @@ export async function fetchMaterializedSecrets({ proxyOrigin, workspaceId, token
  * }} opts
  * @returns {Promise<{ proxy: InjectionProxy, injectionMap: Map, placeholderByKey: Map, proxyUrl: string, caCertPath: string }>}
  */
-export async function startInjectionBroker({ secrets, proxyPort = 0, host = '127.0.0.1', certManager, logger, observer }) {
+export async function startInjectionBroker({ secrets, proxyPort = 0, host = '127.0.0.1', certManager, logger, observer, egress }) {
   const cm = certManager ?? new CertManager()
   await cm.init()
 
@@ -86,6 +100,7 @@ export async function startInjectionBroker({ secrets, proxyPort = 0, host = '127
 
   // observer는 egress 관측기(A-3 1단계). 미전달이면 관측 없이 동작(테스트·로컬 dev).
   const proxy = new InjectionProxy({ injectionMap, certManager: cm, logger, observer })
+  proxy.updateEgressPolicy(egress ?? null)
   const addr = await proxy.start(proxyPort, host)
   const proxyUrl = `http://${host}:${addr.port}`
 

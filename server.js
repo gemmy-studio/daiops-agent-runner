@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { handleChat, resolveApproval, cancelSession, abortAllSessions, isSafeAllowlistPattern } from './handler.js'
 import { readUpdatedInput } from './approval-manager.js'
-import { fetchMaterializedSecrets, startInjectionBroker, writePlaceholderEnvFile } from './proxy/bootstrap.js'
+import { fetchMaterialized, startInjectionBroker, writePlaceholderEnvFile } from './proxy/bootstrap.js'
 import { EgressObserver, setActiveEgressObserver } from './proxy/egress-observer.js'
 import { MEMORY_EDIT_ACTIONS, isMemoryEditAction, isMemoryEditFailure, sanitizeMemoryDetail } from './tools/memory-edit.js'
 import { REMEMBER_ACTIONS, isRememberAction, rememberDecisionFromBody } from './tools/remember.js'
@@ -136,7 +136,7 @@ async function initInjectionProxy() {
     setActiveEgressObserver(egressObserver)
   }
   try {
-    const secrets = await fetchMaterializedSecrets({
+    const { secrets, egress } = await fetchMaterialized({
       proxyOrigin: LLM_PROXY_ORIGIN,
       workspaceId: WORKSPACE_ID,
       token: AUTH_TOKEN,
@@ -149,11 +149,12 @@ async function initInjectionProxy() {
       injectionBroker.injectionMap = injectionMap
       injectionBroker.placeholderByKey = placeholderByKey
       injectionBroker.proxy.updateMap(injectionMap)
+      injectionBroker.proxy.updateEgressPolicy(egress)
       await writePlaceholderEnvFile(INTEGRATIONS_ENV_PATH, placeholderByKey)
-      console.log(`[injection-proxy] 갱신 — 시크릿 ${secrets.length}건`)
+      console.log(`[injection-proxy] 갱신 — 시크릿 ${secrets.length}건, 바깥 통신 ${egress?.mode === 'enforce' ? '차단' : '관측'}`)
       return { ok: true, count: secrets.length }
     }
-    injectionBroker = await startInjectionBroker({ secrets, logger: console, observer: egressObserver })
+    injectionBroker = await startInjectionBroker({ secrets, egress, logger: console, observer: egressObserver })
     // 자식 셸이 프록시/CA를 쓰도록 process.env에 설정 (buildToolEnv가 자식 env로만 번역).
     process.env.DAIOPS_INJECTION_PROXY_URL = injectionBroker.proxyUrl
     process.env.DAIOPS_INJECTION_CA_PATH = injectionBroker.caCertPath

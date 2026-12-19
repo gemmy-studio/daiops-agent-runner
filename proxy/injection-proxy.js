@@ -32,6 +32,7 @@ import {
   PLACEHOLDER_PREFIX,
   SECRET_HOST_NOT_ALLOWED,
 } from './injection-core.js'
+import { buildEgressPolicy, egressBlockPayload } from './egress-policy.js'
 
 /** hop-by-hop 헤더 — 프록시가 업스트림/클라이언트로 전달하지 않는다(RFC 7230 §6.1 + proxy-*). */
 const HOP_BY_HOP = Object.freeze([
@@ -78,8 +79,10 @@ export class InjectionProxy {
    *   },
    * }} opts
    */
-  constructor({ injectionMap, certManager, upstreamCa, logger, observer }) {
+  constructor({ injectionMap, certManager, upstreamCa, logger, observer, egressPolicy }) {
     this.injectionMap = injectionMap ?? new Map()
+    /** 바깥 통신 허용 목록(ADR 42 2단계, `egress-policy.js`). 없으면 관측만 한다 */
+    this.egressPolicy = egressPolicy ?? buildEgressPolicy(null)
     this.certManager = certManager
     this.upstreamCa = upstreamCa
     this.log = logger ?? { info() {}, warn() {}, error() {} }
@@ -91,6 +94,11 @@ export class InjectionProxy {
     this.observer = observer ?? null
     this.server = null
     this.mitm = null
+  }
+
+  /** 허용 목록 교체(재기동 없이 다음 요청부터 반영). cloud materialize 응답의 `egress` 를 넘긴다 */
+  updateEgressPolicy(input) {
+    this.egressPolicy = buildEgressPolicy(input)
   }
 
   /** 시크릿 변경 시 맵 교체(재기동 없이 다음 요청부터 반영). */
@@ -332,8 +340,16 @@ export class InjectionProxy {
     ]
     const blocked = detectBlockedSecrets(scanTexts, dest, this.injectionMap)
 
-    // A-3 1단계 — 목적지 호스트 관측(차단 아님). 경로·쿼리·헤더는 넘기지 않는다(토큰·PII 혼입 방지).
-    this.observer?.record(dest, { blocked: blocked.length > 0 })
+    // 허용 목록(ADR 42 2단계). 켠 AI 팀원만 막는다. 시크릿 차단이 먼저다(더 구체적인 사유)
+    const egressBlocked = blocked.length > 0 ? null : egressBlockPayload(this.egressPolicy, dest)
+
+    // A-3 1단계 — 목적지 호스트 관측. 경로·쿼리·헤더는 넘기지 않는다(토큰·PII 혼입 방지).
+    this.observer?.record(dest, { blocked: blocked.length > 0 || egressBlocked !== null })
+
+    if (egressBlocked) {
+      this.log.warn('[injection-proxy] 바깥 통신 차단(허용 목록 밖)', { host: dest })
+      return { dest, blocked: egressBlocked }
+    }
 
     if (blocked.length > 0) {
       const keys = blocked.map((b) => b.key)

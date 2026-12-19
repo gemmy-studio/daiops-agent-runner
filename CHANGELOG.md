@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+> **배포 순서**: 순서 제약 없음. cloud 가 materialize 응답에 `egress` 를 주기 전까지는 모든 AI 팀원이 지금처럼 관측만 한다.
+
+### Added
+- **바깥 통신 허용 목록(ADR 42 2단계)**: 주입 프록시가 cloud materialize 응답의 `egress`(`mode`, `allowHosts`)를 받아,
+  `mode: 'enforce'` 인 AI 팀원은 목록 밖 호스트를 업스트림에 보내기 전에 403 `egress_host_not_allowed` 와 사유로 돌려보낸다.
+  패턴은 `host` 와 `*.host`(하위만). 샌드박스 안쪽 주소(localhost, 127.0.0.1, ::1)는 늘 허용. 정책이 없거나 모드가 낯설면
+  관측만 한다(정상 업무를 막지 않는 쪽). 막은 호스트는 관측 기록에 `blocked` 로 남는다. `/v1/secrets/refresh` 로 재기동 없이 바뀐다.
+  보안 경계가 아니다: 프록시를 안 쓰는 프로세스, 날 소켓은 3단계(네트워크 계층) 몫
+
 ## [0.45.0] - 2026-12-20
 
 > **배포 순서**: 순서 제약 없음. 클라우드가 `policy.talentGates` 를 보낼 때만 동작한다.
