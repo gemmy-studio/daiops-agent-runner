@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-20
+
 > **배포 순서**: 순서 제약 없음. cloud 가 materialize 응답에 `egress` 를 주기 전까지는 모든 AI 팀원이 지금처럼 관측만 한다.
 
 ### Added
