@@ -248,6 +248,13 @@ const SERVER_RESULT_BLOCK_TYPES = new Set([
 // 등재되지 않은 모델은 ANTHROPIC_DEFAULT_OUTPUT_LIMIT 사용 (미래 모델은 더 작은 capacity일
 // 가능성이 낮으므로 안전).
 export const ANTHROPIC_OUTPUT_LIMITS = Object.freeze({
+  // 다음 세대(앱 MODEL_REGISTRY 로 아직 옮기지 않음). 출처: 모델 표(2026-12-23)
+  'claude-haiku-5-5': 128_000,
+  'claude-sonnet-5-6': 128_000,
+  'claude-opus-5-6': 128_000,
+  'claude-opus-5-5': 128_000,
+  // Claude 5
+  'claude-opus-5': 128_000,
   // Claude 4.8
   'claude-opus-4-8': 128_000,
   // Claude 4.7
@@ -281,7 +288,33 @@ export const ANTHROPIC_DEFAULT_OUTPUT_LIMIT = 128_000
  * 세 표 모두 이 세대를 포함한다(감사 A-201: 종전 표가 4.x 만 알아 claude-opus-5 에서 thinking 이 꺼졌다).
  * 근거: Claude API 문서 Thinking & Effort 표(2026-09-25) — 5세대 전부 adaptive, xhigh 지원, 샘플링 400.
  */
-const GEN5_SUBSTRINGS = Object.freeze(['opus-5', 'sonnet-5', 'fable-5', 'mythos-5'])
+const GEN5_SUBSTRINGS = Object.freeze(['opus-5', 'sonnet-5', 'fable-5', 'mythos-5', 'haiku-5'])
+
+/**
+ * effort 를 안 보내면 API 기본값이 **medium** 인 모델과, 그 자리에 대신 보낼 값. 이 모델들이 대체할
+ * Opus 5 는 기본값이 high 라, 그대로 두면 모델을 올리는 순간 Opus 턴의 깊이가 조용히 내려간다.
+ * Sonnet 5.6 은 넣지 않았다: 지금 Sonnet 4.6 턴은 이 러너가 medium 을 채워 보내므로 기본값 medium 과 같다.
+ * Haiku 5.5 도 넣지 않았다: Haiku 4.5 는 adaptive 를 받지 않아 비교할 깊이가 없다(품질 비교에서 정한다).
+ * 근거: Claude API 문서 Thinking & Effort 표(2026-12-23). Opus 5.6 / 5.5 기본 effort medium.
+ */
+const IMPLICIT_EFFORT_OVERRIDES = Object.freeze([
+  ['opus-5-6', 'high'],
+  ['opus-5-5', 'high'],
+])
+
+/**
+ * 강제 tool_choice(`type: 'tool'` / `'any'`)를 400 으로 거절하는 모델. 근거: Claude API 문서
+ * (2026-12-23): Opus 5.6 / 5.5, Sonnet 5.6 / 5.5, Fable 5.2 / 5.1, Mythos 5.2 / 5.1.
+ */
+const NO_FORCED_TOOL_CHOICE_SUBSTRINGS = Object.freeze([
+  'opus-5-6', 'opus-5-5', 'sonnet-5-6', 'sonnet-5-5', 'fable-5-2', 'fable-5-1', 'mythos-5-2', 'mythos-5-1',
+])
+
+/** 이 모델이 강제 tool_choice 를 거절하는가 (`NO_FORCED_TOOL_CHOICE_SUBSTRINGS`). */
+export function rejectsForcedToolChoice(model) {
+  const m = normalizeModelName(model)
+  return NO_FORCED_TOOL_CHOICE_SUBSTRINGS.some((v) => m.includes(v))
+}
 
 /** Adaptive thinking 지원 세대 — 4.6/4.7/4.8 + 5세대. 매칭은 점·하이픈 양쪽 모두 시도(OpenRouter 호환). */
 export const ADAPTIVE_THINKING_SUBSTRINGS = Object.freeze(['4-6', '4.6', '4-7', '4.7', '4-8', '4.8', ...GEN5_SUBSTRINGS])
@@ -619,7 +652,12 @@ export function buildThinkingOptions(model, thinking) {
   // 있을 때만 effort 를 보내므로, 여기서 'medium' 을 채우면 배정 없는 Opus 턴이 high 에서 medium 으로 내려간다
   // (회귀 R2 4-a). 근거: Claude API 문서 Thinking & Effort 표. 4.x 는 종전대로 medium 을 채운다.
   if (isGen5Model(model) && !(thinking && thinking.effort)) {
-    return { thinking: { type: 'adaptive', display: 'summarized' } }
+    // 기본값이 medium 인 다음 세대는 대체하는 Opus 5 의 기본값(high)을 명시한다(`IMPLICIT_EFFORT_OVERRIDES`).
+    const m = normalizeModelName(model)
+    const implicit = IMPLICIT_EFFORT_OVERRIDES.find(([v]) => m.includes(v))?.[1]
+    return implicit
+      ? { thinking: { type: 'adaptive', display: 'summarized' }, output_config: { effort: implicit } }
+      : { thinking: { type: 'adaptive', display: 'summarized' } }
   }
   const effortRaw = (thinking && thinking.effort) ? String(thinking.effort).toLowerCase() : 'medium'
   let effort = ADAPTIVE_EFFORT_MAP[effortRaw] ?? 'medium'
@@ -1029,13 +1067,19 @@ export function buildAnthropicRequest(args) {
 
   // ── 구조화 출력(AGENT-API-2): 특정 도구 강제 호출 ───────────────────
   // toolChoice가 있으면 해당 도구를 반드시 호출하도록 강제(response_schema 구조화 출력).
-  if (args.toolChoice) body.tool_choice = args.toolChoice
+  // 강제를 거절하는 모델(5.5 이후 Opus, Sonnet 등)에는 auto 로 바꿔 보낸다. 직전 턴의 제출 지시
+  // (STRUCTURED_FINALIZE_PROMPT)와 제출 도구 검증이 그대로 남으므로 모델이 스스로 부르게 된다.
+  if (args.toolChoice) {
+    const forced = args.toolChoice.type === 'tool' || args.toolChoice.type === 'any'
+    body.tool_choice = forced && rejectsForcedToolChoice(args.model) ? { type: 'auto' } : args.toolChoice
+  }
 
   // ── adaptive thinking 자동 wiring ───────────────────────────────────
   // ★ 강제 tool_choice(type:'tool'/'any')와 thinking은 Anthropic에서 공존 불가 — thinking이 켜진 채
   //   강제 tool_choice를 보내면 400("Thinking may not be enabled when tool_choice forces tool use").
   //   구조화 출력은 tool_choice를 강제하므로, toolChoice가 설정되면 thinking을 끈다.
-  const thinkingCfg = body.tool_choice ? null : buildThinkingOptions(args.model, args.thinking)
+  const forcesTool = body.tool_choice && body.tool_choice.type !== 'auto'
+  const thinkingCfg = forcesTool ? null : buildThinkingOptions(args.model, args.thinking)
   if (thinkingCfg) {
     body.thinking = thinkingCfg.thinking
     if (thinkingCfg.output_config) body.output_config = thinkingCfg.output_config
