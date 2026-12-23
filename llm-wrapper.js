@@ -321,7 +321,7 @@ export async function* runAnthropicSdkStream(sdkInput, ctx = {}) {
     prompt: sdkInput.prompt,
     messages: sdkInput.messages,
     options: {
-      model: opts.model ?? 'claude-sonnet-4-6',
+      model: opts.model ?? 'claude-sonnet-5-6',
       systemPrompt: opts.systemPrompt,
       tools,
       allowedTools: opts.allowedTools,

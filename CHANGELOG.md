@@ -4,6 +4,24 @@
 
 ## [Unreleased]
 
+> **배포 순서**: 이 판을 앱 이미지 핀(`AGENT_RUNNER_IMAGE`)에 올린 뒤 앱의 모델 등급 교체(Haiku 5.5, Sonnet 5.6, Opus 5.6)를
+> 내보낸다. 앱 프록시는 러너 판이 0.47.0 미만인 직원의 다음 세대 모델 요청을 앞 세대로 돌리므로(앱 112ab790b),
+> 핀을 올린 뒤 직원이 깨어나 이 판으로 바뀔 때까지는 앞 세대 모델로 돈다. 지금 모델(Haiku 4.5, Sonnet 4.6, Opus 5)
+> 요청은 이 판에서도 그대로다.
+
+### Added
+- **다음 세대 모델 요청 설정**: 세대 표에 Haiku 5.5(`haiku-5`), 출력 한도 표에 Haiku 5.5, Sonnet 5.6, Opus 5.5/5.6, Opus 5.
+  Opus 5.5/5.6 은 effort 를 안 받으면 high 를 명시한다(API 기본 medium). 강제 tool_choice 를 거절(400)하는 모델에는
+  구조화 출력 강제 턴을 auto 로 보낸다.
+
+### Fixed
+- **지난 대화 검사(preserved thinking) 대비**: Haiku 5.5, Sonnet 5.5/5.6, Opus 5.5/5.6 에서 도구 결과 줄이기, 이미지 빼기로
+  앞 메시지를 고친 뒤 thinking 블록을 뗀다. 고친 채 블록을 되돌려 보내면 400 이 날 수 있다.
+
+### Changed
+- **기본 모델**: `DEFAULT_FALLBACK_MODEL`, `llm-wrapper` 기본값을 `claude-sonnet-5-6` 으로(앱 `MODEL_REGISTRY.sonnet.id` 와 맞춤).
+  앱이 모델을 보내지 않는 경우에만 쓰인다.
+
 ## [0.46.0] - 2026-12-20
 
 > **배포 순서**: 순서 제약 없음. cloud 가 materialize 응답에 `egress` 를 주기 전까지는 모든 AI 팀원이 지금처럼 관측만 한다.

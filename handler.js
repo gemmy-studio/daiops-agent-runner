@@ -68,7 +68,7 @@ async function isKeyInIntegrationsEnv(keyName) {
  * SYNC: src/lib/llm/models.ts `MODEL_REGISTRY.sonnet.id`와 수동 동기.
  * 자세한 contract는 ./CONTRACT.md §1-2 참조.
  */
-const DEFAULT_FALLBACK_MODEL = 'claude-sonnet-4-6'
+const DEFAULT_FALLBACK_MODEL = 'claude-sonnet-5-6'
 
 /** 결재 대기 기본 타임아웃 (10분). cloud가 Vercel timeout으로 끊겨도 T4/T5 resume으로 회복. */
 const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60 * 1000
