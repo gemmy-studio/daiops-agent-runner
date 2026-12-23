@@ -310,6 +310,34 @@ const NO_FORCED_TOOL_CHOICE_SUBSTRINGS = Object.freeze([
   'opus-5-6', 'opus-5-5', 'sonnet-5-6', 'sonnet-5-5', 'fable-5-2', 'fable-5-1', 'mythos-5-2', 'mythos-5-1',
 ])
 
+/**
+ * 앞 대화가 바뀐 채 thinking 블록을 되돌려 보내면 400 을 낼 수 있는 모델(preserved thinking 의 지난 대화 검사).
+ * 근거: Claude API 문서(2026-12-23). Haiku 4.5, Sonnet 4.6, Opus 5 는 이 검사를 하지 않는다.
+ * "a request that sends a thinking block back after a change to `system`, `tools`, or earlier `messages` can return a 400."
+ */
+const HISTORY_EDIT_CHECK_SUBSTRINGS = Object.freeze([
+  'opus-5-6', 'opus-5-5', 'sonnet-5-6', 'sonnet-5-5', 'haiku-5-5', 'fable-5-2', 'fable-5-1', 'mythos-5-2', 'mythos-5-1',
+])
+
+/** 이 모델이 지난 대화 검사를 하는가 (`HISTORY_EDIT_CHECK_SUBSTRINGS`). */
+export function runsHistoryEditCheck(model) {
+  const m = normalizeModelName(model)
+  return HISTORY_EDIT_CHECK_SUBSTRINGS.some((v) => m.includes(v))
+}
+
+/**
+ * 앞 메시지를 고친 뒤 부른다. 지난 대화 검사를 하는 모델이면 thinking 블록을 모두 뗀다: 고친 자리 앞뒤의
+ * thinking 블록은 더 이상 유효하지 않아 400 이 날 수 있다(문서 권고: 고친 턴부터 thinking 블록을 뗀다). 앞 턴의
+ * 블록까지 떼는 것은 판정을 단순하게 하려는 것이고, 잃는 것은 줄이기가 돈 순간의 지난 생각뿐이다. 새 턴의 블록은
+ * 다시 쌓인다. 지금 모델(검사 없음)은 종전대로 블록을 둔다.
+ * @returns {boolean} 뗐는지
+ */
+export function dropThinkingAfterHistoryEdit(messages, model) {
+  if (!runsHistoryEditCheck(model)) return false
+  stripThinkingBlocks(messages)
+  return true
+}
+
 /** 이 모델이 강제 tool_choice 를 거절하는가 (`NO_FORCED_TOOL_CHOICE_SUBSTRINGS`). */
 export function rejectsForcedToolChoice(model) {
   const m = normalizeModelName(model)
@@ -1376,7 +1404,7 @@ export async function* runAnthropicTurnManager(input, ctx = {}) {
     // 그래도 초과면 무의미한 413 왕복 대신 조기 종료(classifyLlmError → payload_too_large → cloud 친화 안내).
     let payloadBytes = Buffer.byteLength(payload, 'utf8')
     if (payloadBytes > REQUEST_BYTE_BUDGET) {
-      pruneOldToolResults(messages, {
+      const prunedForBudget = pruneOldToolResults(messages, {
         protectTailCount: PRUNE_PROTECT_TAIL,
         protectTailChars: PRUNE_PROTECT_TAIL_CHARS,
       })
@@ -1386,6 +1414,7 @@ export async function* runAnthropicTurnManager(input, ctx = {}) {
         bytesToFree: Math.ceil(over * 1.2),
         keepRecentImages: 1,
       })
+      if (prunedForBudget > 0 || evicted > 0) dropThinkingAfterHistoryEdit(messages, input.options.model)
       body = buildBody()
       payload = JSON.stringify(body)
       payloadBytes = Buffer.byteLength(payload, 'utf8')
@@ -1494,7 +1523,10 @@ export async function* runAnthropicTurnManager(input, ctx = {}) {
         protectTailCount: PRUNE_PROTECT_TAIL,
         protectTailChars: PRUNE_PROTECT_TAIL_CHARS,
       })
-      if (pruned > 0) ctx.onPrune?.({ pruned })
+      if (pruned > 0) {
+        ctx.onPrune?.({ pruned })
+        dropThinkingAfterHistoryEdit(messages, input.options.model)
+      }
       lastInputTokens = 0
     }
 
