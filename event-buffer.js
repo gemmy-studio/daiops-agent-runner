@@ -216,6 +216,28 @@ export async function ensureBuffer(sessionId) {
 }
 
 /**
+ * 턴을 시작한다는 흔적을 파일로 남긴다. 이벤트는 나중에 쓰므로, 시작하자마자 러너가 꺼지면 흔적이 없다
+ * @param {unknown} sessionId
+ */
+export async function markStarted(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return
+  await ensureBufferDir()
+  await fs.appendFile(bufferPath(sessionId), '').catch((err) => {
+    console.warn(`[event-buffer] 시작 표시 실패 ${sessionId}: ${err instanceof Error ? err.message : String(err)}`)
+  })
+}
+
+/**
+ * 이 세션의 턴을 시작한 적이 있나. 러너가 다시 떠 메모리에 없어도 파일로 안다
+ * @param {unknown} sessionId
+ * @returns {Promise<boolean>}
+ */
+export async function hasBuffer(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return false
+  return buffers.has(sessionId) || fs.access(bufferPath(sessionId)).then(() => true, () => false)
+}
+
+/**
  * 동기 버전 — 파일 복원 없이 메모리 buffer만 보장. 신규 세션 핫패스용.
  *
  * @param {string} sessionId

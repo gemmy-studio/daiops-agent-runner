@@ -8,10 +8,11 @@
  */
 
 import { createServer } from 'node:http'
-import { timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { createChannelAuth, NONCE_HEADER, sha256Hex } from './channel-auth.js'
+import { openRequest, sealResponse } from './channel-seal.js'
 import { handleChat, resolveApproval, cancelSession, abortAllSessions, isSafeAllowlistPattern } from './handler.js'
 import { readUpdatedInput } from './approval-manager.js'
 import { fetchMaterialized, startInjectionBroker, writePlaceholderEnvFile } from './proxy/bootstrap.js'
@@ -19,14 +20,15 @@ import { EgressObserver, setActiveEgressObserver } from './proxy/egress-observer
 import { MEMORY_EDIT_ACTIONS, isMemoryEditAction, isMemoryEditFailure, sanitizeMemoryDetail } from './tools/memory-edit.js'
 import { REMEMBER_ACTIONS, isRememberAction, rememberDecisionFromBody } from './tools/remember.js'
 import { collectRuntimeProbe } from './runtime-probe.js'
-import { sweepOrphanedBuffers } from './event-buffer.js'
+import { hasBuffer, markStarted, sweepOrphanedBuffers } from './event-buffer.js'
 import { admissionStats } from './tool-cpu-lane.js'
 import { initToolCgroup, toolCgroupState } from './tool-cgroup.js'
 import { initToolSandbox, toolSandboxState } from './tool-sandbox.js'
 import { previewInstallRequest, systemPackagesState } from './tools/install-system-package.js'
 
 const PORT = parseInt(process.env.AGENT_RUNNER_PORT ?? '8430', 10)
-const HOST = process.env.AGENT_RUNNER_HOST ?? '0.0.0.0'
+// 비워 두면 IPv4 와 IPv6 를 함께 듣는다. IPv4 만 들으면 다른 프로그램이 ::1 의 같은 포트를 잡아 localhost 로 오는 요청을 먼저 받는다
+const HOST = process.env.AGENT_RUNNER_HOST || undefined
 
 /**
  * HTTP API contract 버전. CONTRACT.md §2·§4 참조.
@@ -92,6 +94,11 @@ if (!AUTH_TOKEN) {
   console.error('[agent-runner] AGENT_RUNNER_TOKEN 환경변수가 설정되지 않았습니다. 종료합니다.')
   process.exit(1)
 }
+const channelAuth = createChannelAuth(AUTH_TOKEN)
+
+/** 비밀 값을 받을 때만 쓰는 키. 8430 포트로는 오가지 않는다. 셸이 물려받지 않게 읽자마자 지운다(CONTRACT.md 3-2) */
+const SECRETS_GRANT = process.env.AGENT_RUNNER_SECRETS_GRANT
+delete process.env.AGENT_RUNNER_SECRETS_GRANT
 
 // ── 크레덴셜 주입 프록시 (Phase 1) — 상시 활성 ─────────────────────────────
 // 사용자 설정 시크릿은 placeholder로만 샌드박스에 두고, 프록시가 허용 호스트로 나갈 때만 실값 치환.
@@ -140,6 +147,7 @@ async function initInjectionProxy() {
       proxyOrigin: LLM_PROXY_ORIGIN,
       workspaceId: WORKSPACE_ID,
       token: AUTH_TOKEN,
+      grant: SECRETS_GRANT,
     })
     if (injectionBroker) {
       // 이미 기동됨 → 맵만 교체 + 파일 재작성 (재기동 없이 다음 요청부터 반영)
@@ -167,14 +175,26 @@ async function initInjectionProxy() {
   }
 }
 
-/** @param {import('node:http').IncomingMessage} req */
-function parseBody(req) {
+/** @param {import('node:http').IncomingMessage} req @returns {Promise<Buffer>} */
+function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []
     req.on('data', (chunk) => chunks.push(chunk))
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')))
+    req.on('end', () => resolve(Buffer.concat(chunks)))
     req.on('error', reject)
   })
+}
+
+/** 서명한 본문과 같은지 보고 풀어서 준다. 다르거나 풀리지 않으면 null. 옛 앱(Bearer)의 본문은 그대로 준다 */
+async function readVerifiedBody(req, auth) {
+  try {
+    const received = await readBody(req)
+    if (!auth.challenge) return received.toString('utf-8')
+    if (sha256Hex(received) !== auth.bodyHash) return null
+    return openRequest(AUTH_TOKEN, auth.challenge, received).toString('utf-8')
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -185,16 +205,6 @@ function parseBody(req) {
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify(data))
-}
-
-/** Bearer 토큰 검증 — 상수 시간 비교(timingSafeEqual)로 타이밍 사이드채널 차단 */
-function verifyAuth(req) {
-  const authHeader = req.headers.authorization ?? ''
-  const expected = `Bearer ${AUTH_TOKEN}`
-  // 길이가 다르면 timingSafeEqual이 throw하므로 먼저 거른다(길이 노출은 무의미).
-  const a = Buffer.from(authHeader)
-  const b = Buffer.from(expected)
-  return a.length === b.length && timingSafeEqual(a, b)
 }
 
 const server = createServer(async (req, res) => {
@@ -253,21 +263,41 @@ const server = createServer(async (req, res) => {
         }
       })(),
       timestamp: Date.now(),
+      // 물어본 쪽이 챌린지를 실었을 때만(CONTRACT.md 2-0)
+      channel: channelAuth.prove(req.headers[NONCE_HEADER]),
     })
     return
   }
 
   // 인증 검증
-  if (!verifyAuth(req)) {
+  const auth = channelAuth.verify(req, url.pathname)
+  if (!auth) {
     sendJson(res, 401, { error: 'Unauthorized' })
+    return
+  }
+  const rawBody = await readVerifiedBody(req, auth)
+  const accepted = rawBody !== null && auth.challenge ? channelAuth.accept(auth) : 'ok'
+  if (rawBody === null || accepted === 'revoked') {
+    sendJson(res, 401, { error: 'Unauthorized' })
+    return
+  }
+  if (auth.challenge) sealResponse(res, AUTH_TOKEN, auth.challenge)
+  if (accepted === 'duplicate') {
+    sendJson(res, 425, { error: 'Already received' })
     return
   }
 
   // POST /v1/chat — turn-manager 멀티턴 루프 호출 + SSE 스트리밍
   if (req.method === 'POST' && url.pathname === '/v1/chat') {
     try {
-      const body = await parseBody(req)
-      const params = JSON.parse(body)
+      const params = JSON.parse(rawBody)
+      if (!params.resume_session_id) {
+        if (accepted === 'unsure' && (await hasBuffer(params.session_id))) {
+          sendJson(res, 425, { error: 'Already received' })
+          return
+        }
+        await markStarted(params.session_id)
+      }
       await handleChat(params, res, req)
     } catch (err) {
       // 원문 에러는 서버 로그로만 — 응답 본문에 상세를 노출하지 않는다.
@@ -310,8 +340,7 @@ const server = createServer(async (req, res) => {
       return
     }
     try {
-      const raw = await parseBody(req)
-      const body = raw ? JSON.parse(raw) : {}
+      const body = rawBody ? JSON.parse(rawBody) : {}
       const kind = String(body.decision ?? body.kind ?? '')
       if (!['allow_once', 'allow_always', 'deny'].includes(kind)) {
         sendJson(res, 400, { error: 'decision must be one of allow_once|allow_always|deny' })
@@ -354,8 +383,7 @@ const server = createServer(async (req, res) => {
       return
     }
     try {
-      const raw = await parseBody(req)
-      const body = raw ? JSON.parse(raw) : {}
+      const body = rawBody ? JSON.parse(rawBody) : {}
       const action = String(body.action ?? (typeof body.value === 'string' ? 'provide' : ''))
       if (action !== 'provide' && action !== 'skip') {
         sendJson(res, 400, { error: 'action must be provide|skip' })
@@ -398,8 +426,7 @@ const server = createServer(async (req, res) => {
       return
     }
     try {
-      const raw = await parseBody(req)
-      const body = raw ? JSON.parse(raw) : {}
+      const body = rawBody ? JSON.parse(rawBody) : {}
       const action = String(body.action ?? 'saved')
       if (!isRememberAction(action)) {
         sendJson(res, 400, { error: `action must be ${REMEMBER_ACTIONS.join('|')}` })
@@ -434,8 +461,7 @@ const server = createServer(async (req, res) => {
       return
     }
     try {
-      const raw = await parseBody(req)
-      const body = raw ? JSON.parse(raw) : {}
+      const body = rawBody ? JSON.parse(rawBody) : {}
       const action = String(body.action ?? 'failed')
       if (!isMemoryEditAction(action)) {
         sendJson(res, 400, { error: `action must be ${MEMORY_EDIT_ACTIONS.join('|')}` })
@@ -468,7 +494,7 @@ const server = createServer(async (req, res) => {
   // 위 verifyAuth 를 지난 뒤다. 바꾸는 일이 없고 승인도 아니다. 설치와 같은 줄에서 돈다(dpkg 잠금)
   if (req.method === 'POST' && url.pathname === '/v1/system-packages/preview') {
     try {
-      const body = JSON.parse(await parseBody(req))
+      const body = JSON.parse(rawBody)
       sendJson(res, 200, await previewInstallRequest({ packages: body?.packages }))
     } catch (err) {
       console.error('[agent-runner] /v1/system-packages/preview error', err instanceof Error ? err.message : err)
@@ -478,10 +504,6 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/v1/secrets/refresh') {
-    if (!verifyAuth(req)) {
-      sendJson(res, 401, { error: 'Unauthorized' })
-      return
-    }
     const result = await initInjectionProxy()
     sendJson(res, result.ok ? 200 : 500, result)
     return
@@ -537,7 +559,7 @@ process.on('unhandledRejection', (reason) => {
 })
 
 server.listen(PORT, HOST, () => {
-  console.log(`[agent-runner] listening on ${HOST}:${PORT}`)
+  console.log(`[agent-runner] listening on ${HOST ?? '*'}:${PORT}`)
   // 크레덴셜 주입 프록시 상시 부팅. 실패해도 러너는 계속 동작(fail-open).
   initInjectionProxy().catch((err) =>
     console.error('[injection-proxy] 부팅 오류:', err instanceof Error ? err.message : err))

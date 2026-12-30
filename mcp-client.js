@@ -140,6 +140,7 @@ const SENSITIVE_HEADER_KEYS = new Set([
   'cookie',
   'set-cookie',
   'proxy-authorization',
+  'x-daiops-mcp-gate',
 ])
 
 /** 인증 토큰 안에 포함될 가능성이 높은 패턴 — 에러 메시지·Bash stdout에 우연히 노출됐을 때 마스킹.
@@ -186,6 +187,26 @@ const TOKEN_VALUE_PATTERNS = [
   // URL 내 자격증명 (scheme://user:pass@host — scheme 앵커로 오탐 방지)
   /\b[a-z][a-z0-9+.\-]*:\/\/[^\s:@/]+:[^\s:@/]+@/gi,
 ]
+
+/**
+ * MCP 서버로 보낸다. 다른 주소로 돌리는 답(redirect)은 같은 출처이거나 같은 호스트의 https 로 올리는 307, 308 만 한 번 따라간다. `fetch` 가 따라가게 두면 인증 머리글과
+ * 사내 MCP 관문의 티켓이 다른 서버로도 가고, 주소 검사(`assertSafeMcpUrl`)도 거치지 않는다
+ * @param {typeof globalThis.fetch} fetchFn
+ * @param {string} url
+ * @param {RequestInit} init
+ */
+async function fetchSameOrigin(fetchFn, url, init) {
+  const send = (to) => fetchFn(to, { ...init, redirect: 'manual' })
+  const res = await send(url)
+  if (res.status !== 307 && res.status !== 308) return res
+  const location = res.headers.get('location')
+  const next = location && URL.canParse(location, url) ? new URL(location, url) : null
+  const from = new URL(url)
+  const upgraded = from.protocol === 'http:' && next?.protocol === 'https:' && next.hostname === from.hostname
+  if (next?.origin !== from.origin && !upgraded) return res
+  await res.body?.cancel()
+  return send(next.href)
+}
 
 /**
  * 로그·에러용 헤더 마스킹 — 민감 키의 값을 `***`로 치환한 *얕은 복사본* 반환.
@@ -622,7 +643,7 @@ export function createMcpHttpClient(spec, ctx = {}) {
       await guardAndObserve()
       let res
       try {
-        res = await fetchFn(spec.url, {
+        res = await fetchSameOrigin(fetchFn, spec.url, {
           method: 'POST',
           headers: buildHeaders(),
           body,
@@ -699,7 +720,7 @@ export function createMcpHttpClient(spec, ctx = {}) {
       try {
         const notifyBody = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })
         await guardAndObserve()
-        await fetchFn(spec.url, {
+        await fetchSameOrigin(fetchFn, spec.url, {
           method: 'POST',
           headers: buildHeaders({ accept: 'application/json' }),
           body: notifyBody,

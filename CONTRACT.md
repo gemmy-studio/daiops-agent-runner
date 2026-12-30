@@ -44,6 +44,40 @@ secret/remember/memory는 approval과 동일한 in-flight resolve 패턴이라 �
 `queued` 는 기본 규칙이 「승인 뒤 수정」이라 매니저 승인함에 올렸다는 뜻이고, `stale` 은 그 사이 목록이 바뀌었다는 뜻이다.
 하위호환: 옛 러너(0.29 이하)는 `detail` 을 무시하고 `queued` · `stale` 을 400 으로 거절한다. cloud 는 그때 `failed` · `not_found` 로 한 번 더 보낸다.
 
+### 2-0. 서로 확인하기 (0.48.0)
+
+클라우드는 8430 포트에 토큰을 보내지 않는다. 샌드박스 안의 다른 프로그램이 그 포트를 잡고 있을 수 있어서다.
+
+1. 클라우드가 `GET /health` 에 `x-daiops-runner-nonce: <32자 16진수>` 를 싣는다. 러너는 답에 `channel: { proof, challenge }` 를 더한다.
+   - `proof` = HMAC-SHA256(토큰, `daiops-runner-proof-v1` + 줄바꿈 + nonce + 줄바꿈 + challenge), 16진수
+   - `challenge` 는 요청 하나에 쓸 값이다. 1분 안에 한 번만 쓸 수 있고(본문은 2분 안에 다 와야 한다), 러너가 다시 뜨면 못 쓴다
+2. 클라우드는 `proof` 가 맞을 때만 요청을 보낸다. `authorization` 대신 `x-daiops-runner-auth: v1.<challenge>.<보내는 본문의 SHA-256>.<mac>` 을 싣는다.
+   - `mac` = HMAC-SHA256(토큰, `daiops-runner-request-v1`, challenge, 메서드, 경로, 본문 SHA-256, retry-of 를 줄바꿈으로 이은 것), 16진수
+   - 401 을 받으면 새 challenge 로 한 번 더 보낸다. 이때 `x-daiops-runner-retry-of: <앞의 challenge>` 를 싣는다. 처음 보낼 때는 mac 의 이 자리가 빈 글자다.
+     앞의 요청을 이미 실행한 러너는 다시 실행하지 않고 425 를 준다. 실행하지 않았으면 앞의 요청은 늦게 와도 받지 않는다.
+     그 사이 다시 뜬 러너는 채팅의 `session_id` 로 시작한 대화가 있으면 425 를 준다. 클라우드는 425 를 받으면 그 대화를 이어받는다
+   - 경로는 러너가 받는 경로다(`/v1/chat`). 앞단 프록시가 붙인 앞부분은 넣지 않는다
+3. 본문과 답은 AES-256-GCM 암호문이다. 열쇠는 HMAC-SHA256(토큰, `daiops-runner-<request 또는 response>-key-v1` + 줄바꿈 + challenge) 32바이트다.
+   - 요청 본문: IV 12바이트 + 암호문 + 태그 16바이트. 빈 본문은 그대로 둔다. 풀리지 않으면 401
+   - 답: 핸들러가 한 번 쓸 때마다 한 줄, base64(암호문 + 태그) + 줄바꿈. IV 는 앞 8바이트가 0 이고 뒤 4바이트가 줄 번호(0부터, big endian)다.
+     AAD 는 상태 코드를 적은 글자(`200`)다. `x-daiops-runner-sealed: 1` 을 싣는다
+   - 답의 끝: `.` + base64(태그) + 줄바꿈. 내용은 비우고 AAD 는 `200|end` 처럼 적는다. 내용이 없는 답에도 보낸다. 클라우드는 이 줄 없이 닫힌
+     답을 도중에 끊긴 것으로 본다
+   - 401(인증 실패)은 감싸지 않는다. 클라우드는 감싸지 않은 답에서 401 과 5xx 만 상태 코드로 읽고, 나머지는 러너의 답으로 보지 않는다
+   - 아래 절의 요청과 응답 형식은 모두 풀고 난 뒤의 것이다
+   - 경로, 시각, 길이는 감추지 않는다. `/health` 답의 나머지 칸(`version` 등)은 증명에 들어 있지 않으니 보안 판단에 쓰지 않는다
+   - 러너는 다른 주소로 넘기는 답(3xx)을 보내지 않는다. 클라우드도 따라가지 않는다
+
+| 만나는 짝 | 동작 |
+|---|---|
+| 새 클라우드, 새 러너 | 위와 같다 |
+| 옛 클라우드, 새 러너 | `Authorization: Bearer` 를 지금처럼 받고, 답도 감싸지 않는다. 클라우드를 되돌려도 대화가 끊기지 않는다 |
+| 새 클라우드, 옛 러너(0.47 이하) | `channel` 이 없다. 클라우드가 DB 의 러너 판을 보고 Bearer 로 보낸다 |
+
+계산은 러너 `channel-auth.js`, `channel-seal.js`, 클라우드 `src/lib/security/runner-token-protection/` 의 `runner-channel.ts`, `runner-seal.ts` 에 있다. 공용 시험 자료
+`test-fixtures/runner-channel-vectors.json` 을 두 저장소에 같게 둔다. **한쪽을 고치면 다른 쪽도 같은 판에서 고친다.**
+아래 절의 "Bearer auth" 는 이 서명도 함께 뜻한다.
+
 ### 2-1. `GET /health` (인증 불필요)
 
 응답:
@@ -231,7 +265,8 @@ agent-runner 시작 시 메인 앱(deployer)이 주입해야 하는 env:
 
 | 변수 | 필수 | 용도 |
 |---|---|---|
-| `AGENT_RUNNER_TOKEN` | yes | Bearer auth |
+| `AGENT_RUNNER_TOKEN` | yes | 클라우드와 서로 확인할 때 쓰는 토큰(2-0) |
+| `AGENT_RUNNER_SECRETS_GRANT` | no | 비밀 값을 받을 때만 쓰는 키(3-2). 읽은 뒤 환경에서 지운다 |
 | `AGENT_RUNNER_PORT` | yes | listen port (기본 8430) |
 | `LLM_PROXY_URL` | yes | cloud LLM proxy |
 | `WORKSPACE_ID` | yes | x-workspace-id 헤더 |
@@ -239,7 +274,7 @@ agent-runner 시작 시 메인 앱(deployer)이 주입해야 하는 env:
 | `AGENT_RUNNER_VCPU` | no | 티어의 vCPU 수. 도구 동시 실행 판단(`/health` `admission.envVcpu`) |
 | `AGENT_RUNNER_LOG_DIR` | no | errors.log 위치 (기본 `/workspace/.agent-runner/logs`) |
 | `AGENT_RUNNER_TOOL_SANDBOX` | no | `off` 면 도구 명령 감싸기를 끈다(기본 `auto`: 부팅 점검을 통과하면 켬) |
-| `AGENT_RUNNER_HOST` | no | bind host (기본 0.0.0.0) |
+| `AGENT_RUNNER_HOST` | no | bind host (기본: IPv4 와 IPv6 모두) |
 | `AGENT_RUNNER_MCP_MAX_RESULT_CHARS` | no | **개별 MCP 도구 결과 상한**(기본 100,000자 ≈ 25K토큰). 넘으면 원문을 오프로드 파일로 빼고 프리뷰 + 페이지네이션 안내만 남긴다. per-turn 예산(`AGENT_RUNNER_TURN_RESULT_BUDGET_CHARS`)은 *합계* 기준이라 단일 호출을 못 잡는다. |
 | `AGENT_RUNNER_MCP_MAX_RESPONSE_BYTES` | no | **MCP 응답 본문 바이트 상한**(기본 16MB). 넘으면 스트림을 끊고 거절한다 — 자르면 JSON이 깨지므로 거절이 정직하다. 컨텍스트 보호가 아니라 **OOM 방어**다(러너는 워크스페이스 공유 프로세스). |
 | `AGENT_RUNNER_OFFLOAD_RETENTION_MS` | no | 오프로드 파일 보관 기간(기본 7일). 지난 파일은 다음 오프로드 때(시간당 1회) 정리한다. |
@@ -260,6 +295,20 @@ agent-runner 시작 시 메인 앱(deployer)이 주입해야 하는 env:
 (비대화형 경로)에서는 헤더 자체가 붙지 않고, cloud는 해당 행을 NULL로 남긴다.
 direct Anthropic 경로(로컬·테스트)에는 붙지 않는다.
 
+### 3-2. 비밀 값 받기 (0.48.0)
+
+러너는 부팅할 때와 `POST /v1/secrets/refresh` 를 받을 때 `GET <클라우드>/api/internal/secrets/materialize` 를 부른다.
+
+| 헤더 | 출처 |
+|---|---|
+| `authorization: Bearer <토큰>` | `AGENT_RUNNER_TOKEN` |
+| `x-workspace-id` | `WORKSPACE_ID` |
+| `x-daiops-secrets-grant` | `AGENT_RUNNER_SECRETS_GRANT`. 없으면 싣지 않는다 |
+
+- 클라우드는 0.48.0 이상인 러너에게 이 키를 요구한다. 토큰만으로는 비밀 값을 받지 못한다.
+- 키는 러너를 띄우는 명령의 환경 변수로만 온다. 8430 포트로 보내지 않는다.
+- 허용 호스트가 없는 비밀은 값 대신 자리만 온다. 러너는 허용 호스트가 없으면 어디에도 넣지 않으므로 동작은 같다.
+
 ## 4. schemaVersion 증가 규칙
 
 `schemaVersion`은 §2 HTTP API contract의 호환성 버전이다. 아래에 해당하면 +1:
@@ -269,4 +318,4 @@ direct Anthropic 경로(로컬·테스트)에는 붙지 않는다.
 - SSE event 종류 추가/제거 (cloud sdk-event-mapper 측 변경 동반)
 - 인증 방식 변경
 
-호환 변경(필드 추가 등)은 schemaVersion 유지. 메인 앱은 deploy 직후 `/health` 호출로 `schemaVersion` 일치를 검증하고, mismatch 시 명시 에러로 분기한다.
+호환 변경(필드 추가 등)은 schemaVersion 유지. 0.48.0 의 서명은 Bearer 를 그대로 받으므로 올리지 않았다. 메인 앱은 deploy 직후 `/health` 호출로 `schemaVersion` 일치를 검증하고, mismatch 시 명시 에러로 분기한다.

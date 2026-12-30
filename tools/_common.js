@@ -27,7 +27,7 @@ export const MAX_READ_LIMIT = 2000
  * 사용자 연동 시크릿은 BASH_ENV(/workspace/.integrations.env)로 의도적 주입이므로 건드리지 않는다.
  */
 const TOOL_ENV_DENYLIST = Object.freeze([
-  'AGENT_RUNNER_TOKEN', 'LLM_PROXY_URL',
+  'AGENT_RUNNER_TOKEN', 'AGENT_RUNNER_SECRETS_GRANT', 'LLM_PROXY_URL',
   // 크레덴셜 주입 프록시 내부 설정 — 자식은 HTTP_PROXY/CA 형태로만 받고 원본 설정은 못 봐야 한다.
   'DAIOPS_INJECTION_PROXY_URL', 'DAIOPS_INJECTION_CA_PATH',
 ])

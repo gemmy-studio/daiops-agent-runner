@@ -27,6 +27,7 @@ test('isReservedKey: 시스템·인프라 예약어 거부 (대소문자·prefix
   assert.equal(isReservedKey('LLM_PROXY_URL'), true)
   assert.equal(isReservedKey('WORKSPACE_ID'), true)
   assert.equal(isReservedKey('AGENT_RUNNER_TOKEN'), true)
+  assert.equal(isReservedKey('AGENT_RUNNER_SECRETS_GRANT'), true)
   assert.equal(isReservedKey('ANTHROPIC_API_KEY'), true)
   assert.equal(isReservedKey('LD_PRELOAD'), true) // LD_ prefix
   assert.equal(isReservedKey('DYLD_INSERT_LIBRARIES'), true) // DYLD_ prefix

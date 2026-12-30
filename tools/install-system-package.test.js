@@ -228,7 +228,7 @@ describe('previewInstallRequest(결재 카드 미리 보기)', () => {
 
   it('러너 엔드포인트는 인증 뒤에 있다', () => {
     const src = readFileSync(new URL('../server.js', import.meta.url), 'utf8')
-    const auth = src.indexOf('if (!verifyAuth(req)) {')
+    const auth = src.indexOf('if (!auth) {')
     const route = src.indexOf("url.pathname === '/v1/system-packages/preview'")
     assert.ok(auth > 0 && route > auth)
   })

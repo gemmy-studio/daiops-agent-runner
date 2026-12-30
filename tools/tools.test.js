@@ -45,6 +45,16 @@ describe('buildToolEnv — 내부 시크릿 스크럽', () => {
     }
   })
 
+  it('비밀 값 전용 키를 자식 env에서 제거', () => {
+    process.env.AGENT_RUNNER_SECRETS_GRANT = 'grant'
+    try {
+      assert.equal(buildToolEnv().AGENT_RUNNER_SECRETS_GRANT, undefined)
+      assert.equal(buildToolEnv({ AGENT_RUNNER_SECRETS_GRANT: 'x' }).AGENT_RUNNER_SECRETS_GRANT, undefined)
+    } finally {
+      delete process.env.AGENT_RUNNER_SECRETS_GRANT
+    }
+  })
+
   it('runBash 실행 시 AGENT_RUNNER_TOKEN이 셸에서 보이지 않음 (E2E)', async () => {
     const prev = { ...process.env }
     process.env.AGENT_RUNNER_TOKEN = 'secret-token-e2e'
