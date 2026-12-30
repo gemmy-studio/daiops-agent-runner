@@ -47,10 +47,11 @@ export async function fetchMaterializedSecrets(opts) {
 /**
  * materialize 응답 전체: 시크릿과 바깥 통신 허용 목록(`egress`, ADR 42 2단계).
  * 옛 cloud 는 `egress` 를 주지 않는다. 그때는 `null` 이고 프록시는 관측만 한다.
- * @param {{ proxyOrigin: string, workspaceId: string, token: string, fetchFn?: typeof fetch }} opts
+ * `grant` 는 비밀 값을 받을 때만 쓰는 키다. 옛 cloud 는 주지 않고 보지도 않는다.
+ * @param {{ proxyOrigin: string, workspaceId: string, token: string, grant?: string, fetchFn?: typeof fetch }} opts
  * @returns {Promise<{ secrets: Array<{key:string, value:string, allowedHosts:string[]}>, egress: { mode?: string, allowHosts?: string[] } | null }>}
  */
-export async function fetchMaterialized({ proxyOrigin, workspaceId, token, fetchFn }) {
+export async function fetchMaterialized({ proxyOrigin, workspaceId, token, grant, fetchFn }) {
   const doFetch = fetchFn ?? globalThis.fetch
   const url = proxyOrigin.replace(/\/+$/, '') + MATERIALIZE_PATH
   const res = await doFetch(url, {
@@ -58,6 +59,7 @@ export async function fetchMaterialized({ proxyOrigin, workspaceId, token, fetch
     headers: {
       authorization: `Bearer ${token}`,
       'x-workspace-id': workspaceId,
+      ...(grant ? { 'x-daiops-secrets-grant': grant } : {}),
     },
   })
   if (!res.ok) {

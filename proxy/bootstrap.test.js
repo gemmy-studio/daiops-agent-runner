@@ -43,6 +43,18 @@ describe('fetchMaterializedSecrets', () => {
     assert.equal(captured.opts.headers['x-workspace-id'], 'ws1')
     assert.deepEqual(secrets, [{ key: 'K', value: 'v', allowedHosts: ['h'] }])
   })
+  it('전용 키가 있으면 싣고, 없으면 싣지 않는다', async () => {
+    const seen = []
+    const fetchFn = async (_url, init) => {
+      seen.push(init.headers['x-daiops-secrets-grant'])
+      return { ok: true, json: async () => ({ data: { secrets: [] } }) }
+    }
+    const base = { proxyOrigin: 'https://cloud.x', workspaceId: 'ws', token: 'tok', fetchFn }
+    await fetchMaterializedSecrets({ ...base, grant: 'only-for-secrets' })
+    await fetchMaterializedSecrets(base)
+    assert.deepEqual(seen, ['only-for-secrets', undefined])
+  })
+
   it('HTTP 에러는 throw', async () => {
     const fetchFn = async () => ({ ok: false, status: 401 })
     await assert.rejects(() => fetchMaterializedSecrets({

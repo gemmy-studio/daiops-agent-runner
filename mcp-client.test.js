@@ -479,6 +479,56 @@ describe('createMcpHttpClient — 기본', () => {
 
 // ── createMcpToolRegistry ─────────────────────────────────────────────
 
+describe('createMcpHttpClient: 다른 주소로 돌리는 답', () => {
+  const SECRET = { 'x-api-key': 'server-key', 'x-daiops-mcp-gate': 'ticket' }
+
+  /** `from` 으로 오면 `to` 로 돌리고, 그 밖의 주소는 정상으로 답하는 서버. 어디로 무엇을 보냈는지 적는다 */
+  async function callThrough(from, to, status) {
+    const sent = []
+    const client = createMcpHttpClient({ name: 'moved', url: from, headers: SECRET }, {
+      lookupFn: stubLookup,
+      fetchFn: async (url, init) => {
+        sent.push({ url, redirect: init.redirect, key: init.headers['x-api-key'], ticket: init.headers['x-daiops-mcp-gate'] })
+        if (url === from) return new Response('', { status, headers: { location: to } })
+        const { id } = JSON.parse(init.body)
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [{ name: 'find' }] } }), { headers: { 'content-type': 'application/json' } })
+      },
+    })
+    const tools = await client.listTools().catch((err) => err)
+    return { sent, tools }
+  }
+
+  for (const [name, to] of [
+    ['다른 서버', 'https://evil.example/mcp'],
+    ['같은 이름의 다른 포트', 'https://tool.example:9443/mcp'],
+    ['사설망 주소', 'http://169.254.169.254/latest'],
+    ['https 를 http 로 내리기', 'http://tool.example/mcp'],
+    ['읽을 수 없는 주소', 'http://'],
+  ]) {
+    it(`${name}로 돌리면 따라가지 않는다`, async () => {
+      const { sent, tools } = await callThrough('https://tool.example/mcp', to, 307)
+      assert.deepEqual([...new Set(sent.map((s) => s.url))], ['https://tool.example/mcp'])
+      assert.ok(sent.every((s) => s.redirect === 'manual'), 'fetch 가 스스로 따라가지 않게 부른다')
+      assert.match(String(tools), /HTTP 307/)
+    })
+  }
+
+  for (const [name, from, to] of [
+    ['같은 서버의 다른 경로', 'https://tool.example/mcp', '/mcp/'],
+    ['같은 서버의 https', 'http://tool.example/mcp', 'https://tool.example/mcp'],
+  ]) {
+    it(`${name}로 돌리면 이어서 부른다`, async () => {
+      const { sent, tools } = await callThrough(from, to, 308)
+      assert.deepEqual(tools.map((t) => t.name), ['find'])
+      assert.equal(sent.at(-1).key, 'server-key')
+    })
+  }
+
+  it('사내 MCP 관문 티켓은 로그에서 가린다', () => {
+    assert.equal(maskSensitiveHeaders(SECRET)['x-daiops-mcp-gate'], '***')
+  })
+})
+
 describe('createMcpToolRegistry — 멀티 서버 라우팅', () => {
   it('서버별 도구를 mcp__<server>__<tool>로 프리픽스', async () => {
     const { fetchFn: f1 } = mockMcpServer({

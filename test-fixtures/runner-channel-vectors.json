@@ -1,0 +1,47 @@
+{
+  "about": "클라우드(daiops)와 러너가 같은 계산을 하는지 보는 공용 자료. 두 저장소에 같은 파일을 둔다. 계산을 바꾸면 양쪽을 함께 바꾼다",
+  "token": "vector-runner-token",
+  "nonce": "0123456789abcdef0123456789abcdef",
+  "challenge": "1a2b-abababababababababababababababab-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "proof": "57d966b5f2342bc5ab47cfaa1e5c0a833b33fb873fa7cd555b6eddae87bd88fe",
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/v1/chat",
+      "body": "{\"message\":\"안녕하세요, 매출 알려 주세요\"}",
+      "retryOf": "",
+      "sealed": "ABEiM0RVZneImaq7NrWPn+Y2ZxnioZ2wEkxw9UuWPOBFirppBavih2p1dOqSvUjrBB5s6IYqkxxc5U592TJ53kD9ugh8E7B+jtyizrZWbNNNLw==",
+      "signature": "v1.1a2b-abababababababababababababababab-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.7080fc1bb3fceb49809b7b5be78c407a0792f8078803414733a78338e78c2c09.0dcd1a6b4bc1e9817168d7b7bc4fd2f712d4d4fe3d481dced4fa77b01d6809ed"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/cancel/5f0c",
+      "body": "",
+      "retryOf": "1a2a-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "sealed": "",
+      "signature": "v1.1a2b-abababababababababababababababab-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.db3d8536efabe166eee696e2f3e0f2d01de8838de08231e58ebf6e4f8bb08d39"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/auth-check",
+      "body": "",
+      "retryOf": "",
+      "sealed": "",
+      "signature": "v1.1a2b-abababababababababababababababab-cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd.e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.5955c7b885790cdd87583a657d003325e8e10e2ed530d8cb05b3a3b45b005ab3"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "chunks": [
+      "event: token\ndata: {\"text\":\"안녕\"}\n\n",
+      "",
+      "event: done\ndata: {}\n\n"
+    ],
+    "lines": [
+      "QL8AYpKBEC71Z5TuWI02t5kHhGk8MQJy1VzSq/rripuiwLavhaxQoiUjq8+73KZtVA6WCk7E",
+      "fa6NHx5+nvZhVuSEr86ekw==",
+      "hMva+lGq/POQcsuy810f2/MCIRdjz53IQazKVwktjj5bNJC7eEc=",
+      ".n7Z1DNXmh7xb8LYWDjOuhQ=="
+    ]
+  }
+}

@@ -30,6 +30,8 @@ const {
   getEventsSince,
   getBufferState,
   forceCleanup,
+  hasBuffer,
+  markStarted,
   RETENTION_AFTER_DONE_MS,
   CLOUD_STALE_THINKING_THRESHOLD_MS,
   sweepOrphanedBuffers,
@@ -184,4 +186,23 @@ test('sweep — 디렉토리가 없어도 throw하지 않는다 (첫 부팅)', a
   // 정리 실패가 부팅을 막아서는 안 된다(fail-soft).
   const result = await sweepOrphanedBuffers()
   assert.equal(typeof result.deleted, 'number')
+})
+
+test('markStarted: 이벤트를 하나도 못 쓰고 꺼진 턴도 시작했다는 것을 안다', async () => {
+  assert.equal(await hasBuffer('killed-early'), false)
+  await markStarted('killed-early')
+  assert.equal(await hasBuffer('killed-early'), true)
+  const restored = await ensureBuffer('killed-early')
+  assert.deepEqual([restored.events.length, restored.done], [0, false], '이어받을 것은 없다')
+  await forceCleanup('killed-early')
+  assert.equal(await hasBuffer('killed-early'), false)
+})
+
+test('markStarted: 이미 쓴 이벤트를 지우지 않고, 번호가 없으면 아무것도 하지 않는다', async () => {
+  const file = path.join(TMP, 'agent-runner-events-kept.jsonl')
+  await fs.writeFile(file, '{"seq":1}\n')
+  await markStarted('kept')
+  assert.equal(await fs.readFile(file, 'utf-8'), '{"seq":1}\n')
+  await markStarted(undefined)
+  assert.equal(await hasBuffer(undefined), false)
 })

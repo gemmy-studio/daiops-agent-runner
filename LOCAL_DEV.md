@@ -46,7 +46,7 @@ npm install                              # 의존성 0개라 즉시 끝남
 AGENT_RUNNER_TOKEN=dev-token \
 ANTHROPIC_API_KEY=sk-ant-... \
 node server.js                           # 또는 npm run dev (node --watch)
-# → [agent-runner] listening on 0.0.0.0:8430
+# 출력: [agent-runner] listening on *:8430
 ```
 
 > `WORKSPACE_ID`·`LLM_PROXY_URL`은 **설정하지 않는다** (위 가드 표 참조). 이 둘이 없어야 direct Anthropic 경로로 흐른다.
@@ -95,7 +95,7 @@ LLM 호출을 메인 앱의 proxy endpoint로 보낸다. 프로덕션 경로(키
 | `LLM_PROXY_URL` | yes | cloud LLM proxy endpoint | `https://daiops-dev.example.com/api/internal/llm/messages` |
 | `WORKSPACE_ID` | yes | `x-workspace-id` 헤더 | `ws-local-dev` |
 | `AGENT_RUNNER_PORT` | no | listen port | `8430` (기본) |
-| `AGENT_RUNNER_HOST` | no | bind host | `0.0.0.0` (기본) |
+| `AGENT_RUNNER_HOST` | no | bind host | 비워 둠 (IPv4, IPv6 모두) |
 | `BASH_ENV` | no | Bash 도구 auto-source 파일 | `/workspace/.integrations.env` |
 
 > 로컬 메인 앱(`localhost:3000`)을 proxy로 쓰려면 daiops 워크스페이스에서 `pnpm dev:tunnel`로 ngrok을 띄우고 그 공인 URL을 `LLM_PROXY_URL`로 지정한다 (sandbox→localhost 도달 불가 때문). 자세히는 아래 "메인 앱과 함께 띄우기" 참조.
