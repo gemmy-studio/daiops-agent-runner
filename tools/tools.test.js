@@ -512,6 +512,16 @@ describe('BashOutput / KillShell — 백그라운드 잡 제어', () => {
     })
   })
 
+  it('회사 DB 를 연결했는데 네트워크를 뗄 수 없는 곳이면 명령을 돌리지 않는다', async () => {
+    const marker = path.join(os.tmpdir(), `net-required-${process.pid}`)
+    for (const run_in_background of [false, true]) {
+      const r = await runBash({ command: `touch ${marker}`, run_in_background }, { networkIsolation: 'required' })
+      assert.equal(r.is_error, true)
+      assert.match(r.content, /Bash is unavailable/)
+    }
+    await assert.rejects(() => fs.stat(marker))
+  })
+
   it('장기 잡: BashOutput running → KillShell 종료 → exited', async () => {
     await withJobsDir(async () => {
       const r = await runBash({ command: 'sleep 30', run_in_background: true })

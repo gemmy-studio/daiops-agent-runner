@@ -18,6 +18,7 @@ import { ensureJobKeepalive, resolveJobsDir, resolveJobsMetaDir } from '../job-k
 import { admitTool, buildSpawnArgs, MIN_FREE_BYTES } from '../tool-cpu-lane.js'
 import { attachToToolCgroup } from '../tool-cgroup.js'
 import { wrapToolSpawn, toolSandboxRefusal } from '../tool-sandbox.js'
+import { planNetwork, ISOLATED_JOB_NOTE } from '../net-isolation.js'
 import { logWarn } from '../logger.js'
 
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -54,7 +55,7 @@ export const BASH_TOOL = Object.freeze({
 
 /**
  * @param {{command: string, timeout?: number, description?: string}} input
- * @param {{ cwd?: string, signal?: AbortSignal, env?: Record<string,string>, onProgress?: (p: {elapsed_s: number, tail: string}) => void }} [ctx]
+ * @param {{ cwd?: string, signal?: AbortSignal, env?: Record<string,string>, networkIsolation?: string, onProgress?: (p: {elapsed_s: number, tail: string}) => void }} [ctx]
  * @returns {Promise<{content: string, is_error?: boolean}>}
  */
 export async function runBash(input, ctx = {}) {
@@ -73,7 +74,10 @@ export async function runBash(input, ctx = {}) {
 
   // 백그라운드: detached spawn 후 즉시 job_id 반환 (timeout/await 미적용).
   if (input.run_in_background === true) {
-    return runBackground(input, ctx, cwd)
+    const network = await planNetwork(ctx.networkIsolation)
+    if (network.refusal) return { content: network.refusal, is_error: true }
+    if (ctx.signal?.aborted) return { content: 'Bash: aborted', is_error: true }
+    return runBackground(input, ctx, cwd, network)
   }
 
   const timeoutMs = Math.min(
@@ -96,8 +100,13 @@ export async function runBash(input, ctx = {}) {
     })
   }
 
+  // 메모리를 기다린 뒤에 정한다. 기다리는 사이에 떼기 시작했으면 이 명령도 떼어서 띄운다
+  const network = await planNetwork(ctx.networkIsolation)
+  if (network.refusal) return { content: network.refusal, is_error: true }
+  if (ctx.signal?.aborted) return { content: 'Bash: aborted', is_error: true }
+
   return await new Promise((resolve) => {
-    const { file, args } = wrapToolSpawn(buildSpawnArgs(['-c', input.command]), { protectedPaths: ctx.protectedPaths })
+    const { file, args } = wrapToolSpawn(buildSpawnArgs(['-c', input.command]), { protectedPaths: ctx.protectedPaths, network })
     const child = spawn(file, args, {
       cwd,
       env: buildToolEnv(ctx.env),
@@ -206,9 +215,10 @@ export async function runBash(input, ctx = {}) {
  * @param {{command: string}} input
  * @param {{ env?: Record<string,string> }} ctx
  * @param {string} cwd
+ * @param {{ isolate: boolean }} network
  * @returns {{content: string, is_error?: boolean}}
  */
-function runBackground(input, ctx, cwd) {
+function runBackground(input, ctx, cwd, network) {
   const jobsDir = resolveJobsDir()
   // 메타는 감싼 셸이 못 쓰는 폴더에 둔다(job-keepalive.js resolveJobsMetaDir)
   const metaDir = resolveJobsMetaDir()
@@ -241,7 +251,7 @@ function runBackground(input, ctx, cwd) {
   // 장기 백그라운드 파싱이 인터랙티브 turn의 CPU를 굶기지 않게 한다.
   // Wave 1부터는 이름 분기 없이 모든 백그라운드 잡이 저우선이다 — 종전에는 분류를 벗어난 장기 잡이
   // nice 0으로 무제한 누적될 수 있었고, 백그라운드는 세마포어도 없어 방어가 0이었다.
-  const { file, args } = wrapToolSpawn(buildSpawnArgs(['-c', wrapped]), { protectedPaths: ctx.protectedPaths, background: true })
+  const { file, args } = wrapToolSpawn(buildSpawnArgs(['-c', wrapped]), { protectedPaths: ctx.protectedPaths, background: true, network })
 
   let child
   try {
@@ -278,6 +288,6 @@ function runBackground(input, ctx, cwd) {
   try { ensureJobKeepalive() } catch { /* keepalive 시작 실패는 잡 실행에 비치명 */ }
 
   return {
-    content: JSON.stringify({ job_id: jobId, pid: child.pid, status: 'running', log: logPath }),
+    content: JSON.stringify({ job_id: jobId, pid: child.pid, status: 'running', log: logPath, ...(network.isolate ? { note: ISOLATED_JOB_NOTE } : {}) }),
   }
 }

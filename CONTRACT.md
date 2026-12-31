@@ -127,7 +127,8 @@ secret/remember/memory는 approval과 동일한 in-flight resolve 패턴이라 �
     "bwrap": "/opt/agent-runner/tools/bwrap/bwrap-x64",
     "selfCheck": { "runner": "blocked", "runnerState": "blocked", "protected": "blocked", "jobsMeta": "blocked", "usrBin": "blocked", "rootDir": "blocked", "tmp": "written", "umount": "blocked", "parentMove": "blocked", "runnerPid": "hidden", "runnerMem": "blocked", "runnerEnv": "blocked", "procSys": "ro" },
     "reason": null,
-    "wrapped": 12
+    "wrapped": 12,
+    "network": { "available": true, "reason": null, "isolated": 3, "refused": false }
   },
   "timestamp": 1717000000000
 }
@@ -150,6 +151,7 @@ secret/remember/memory는 approval과 동일한 in-flight resolve 패턴이라 �
   - `memoryLimitBytes` / `minFreeBytes`: 판정에 쓰인 상한과 확보 임계값. 상한을 못 읽으면 `null`.
 - `toolCgroup`: **커널 집행 계층 상태**(`tool-cgroup.js`). 도구 자식 프로세스를 별도 cgroup v2 서브그룹에 넣어 `cpu.weight`·`memory.high`·`memory.max`를 커널이 집행하게 한다. 쓰기 위임이 없는 환경에서는 비활성되고 nice + admission이 방어를 담당한다(기능 저하 없음, 보장만 약해짐).
 - `toolSandbox`: **도구 명령 감싸기 상태**(`tool-sandbox.js`, 2026-11-25 보안 2차-가 2-2, 2-3). Bash 자식 프로세스를 bubblewrap 으로 감싸 러너 프로그램(`/opt/agent-runner`), 러너 상태(`/workspace/.agent-runner`, 잡 폴더 제외), 보호 경로(`policy.protectedPaths`)를 읽기 전용으로 덮고 권한을 내린다. 부팅 때 감싼 셸로 스스로 점검해 통과해야 켜진다(`selfCheck`). 통과하지 못하거나 bubblewrap 이 없으면 감싸지 않고 `reason` 에 사유를 싣는다. `mountProc: false` 는 새 /proc 를 못 붙여 바깥 /proc 를 쓰는 모드(0.41.2, Daytona). `blocking: true` 는 bubblewrap 이 있는데 점검이 실패한 고장 상태로, 이때 Bash 는 실행하지 않고 거절한다(0.41.3, 대표 결정 11-26). `bwrap` 은 쓰는 실행 파일이다: 러너 묶음의 `tools/bwrap/` 이 먼저이고 점검에 실패하면 이미지의 것(0.44.0). bubblewrap 이 없는 옛 샌드박스와 `AGENT_RUNNER_TOOL_SANDBOX=off` 는 막지 않는다.
+  - `network`(0.49.0): 명령의 네트워크 분리(2-5). `available` 은 부팅 점검을 통과했는지, `reason` 은 통과하지 못한 까닭, `isolated` 는 떼어서 띄운 명령 수, `refused` 는 떼지 못해 명령을 거절하는 중인지다. 앱은 `refused` 를 상태 경고로 보인다. 0.49.0 전에는 이 칸이 없다
   - `enabled`: 활성 여부. `reason`: **비활성 사유(비활성이면 항상 문자열)** — 조용한 실패를 막기 위해 반드시 실린다. 활성이면 `null`.
   - `cpuWeight`: 도구 그룹의 `cpu.weight`(기본 20 — 루트 기본 100 대비 약 1/5 몫). 이 값 쓰기가 실패하면 부분 적용 상태로 두지 않고 전체를 비활성한다.
   - `memoryHigh` / `memoryMax`: 상한의 60% / 80%. `high`는 **소프트**(초과 시 회수 압력으로 감속, 죽이지 않음), `max`는 **하드**(초과 시 이 그룹 내에서 OOM kill → 희생자가 도구 자식으로 한정되고 러너 본체는 보호된다). 컨테이너 상한을 모르면 둘 다 `null`이고 CPU 가중치만 적용된다.
@@ -182,6 +184,7 @@ Request body 필드(`handleChat` 이 읽는 `rawParams.*` 전부. 줄 번호 대
   `buildThinkingOptions`의 `ADAPTIVE_EFFORT_MAP` 한 곳에서만 한다(미지의 값 → `medium`). 목록을
   양쪽에 두면 cloud가 새 칸을 쓸 때마다 러너 재배포가 필요해진다. `xhigh`는 4.7+ 세대만 수용하고
   그 외에서는 `max`로 다운그레이드된다.
+- `network_isolation`: `'required' | 'preferred'` (옵션, 0.49.0). 이 턴의 Bash 명령을 네트워크 없이 띄운다(2-5). 모르는 값은 보내지 않은 것으로 본다
 - `resume_session_id`, `from_seq`: resume 모드
 
 Response: SSE stream. event 종류는 `event-buffer.js` / cloud `sdk-event-mapper.ts` 참조.
@@ -258,6 +261,26 @@ Response: `{ ok: true, approval_id }` (200) | `{ error, approval_id }` (409 — 
 Response: `{ ok: true, session_id }` (200) | `{ error, session_id }` (404 — 세션이 이미 종료돼
 activeSessions에 없음 = "취소할 것 없음", cloud는 성공으로 관대 처리) | `{ error }` (400 — sessionId 누락).
 멱등: 이미 종료된 세션 재취소는 404.
+
+### 2-5. 명령의 네트워크 분리 (0.49.0)
+
+바깥 통신을 막는 AI 팀원의 Bash 명령을 네트워크 없이 띄운다. 나가는 길은 주입 프록시로 이어지는 소켓 파일 하나이고, 허용 목록은 전과 같이 프록시가 지킨다.
+
+| `network_isolation` | 뗄 수 있음 | 뗄 수 없음 |
+|---|---|---|
+| `required` | 떼어서 띄운다 | 명령을 실행하지 않고 이유를 돌려준다. `/health.toolSandbox.network.refused` 가 `true` 가 된다 |
+| `preferred` | 떼어서 띄운다 | 전과 같이 띄운다 |
+| 없음, 모르는 값 | 프록시가 차단 중(`egress.mode: 'enforce'`)이면 떼어서 띄운다 | 전과 같이 띄운다 |
+
+- 뗄 수 있는지는 부팅 때 떼어 낸 셸로 스스로 점검해 정한다. 명령 감싸기(`toolSandbox.enabled`)가 꺼져 있으면 뗄 수 없다
+- 허용 목록을 아직 받지 못했으면 명령을 띄우기 전에 한 번 더 받는다(최대 5초). 그래도 받지 못하면 떼어서 띄우고 프록시가 모두 막는다
+- 명령 안의 `HTTP_PROXY`, `HTTPS_PROXY` 는 전과 같은 주소다. 명령 안에서 중계(`proxy/shell-relay.js`)가 그 포트를 듣고 소켓 파일로 잇는다
+- 명령마다 `127.0.0.1` 이 따로다. 한 명령이 띄운 서버는 그 명령 안에서만 닿는다. 백그라운드로 띄우면 결과에 그 안내가 붙는다
+- 떼어 낸 명령의 요청은 허용 목록에 있어도 러너 쪽 `127.0.0.1`, `localhost` 로 보내지 않는다(403)
+- 떼기 시작할 때(이 값을 보낸 턴이 시작되거나 차단하는 목록을 받을 때) 네트워크가 있는 채로 떠 있던 명령을 모두 끝낸다. 먼저 시작해
+  아직 도는 턴의 명령도 끝나고, 그 턴이 다음에 띄우는 명령부터 떼어서 뜬다. 감싼 명령만 끝내고 러너와 앱이 띄운 프로그램은 그대로 둔다
+- 백그라운드로 띄운 떼어 낸 명령은 본 명령이 끝나면 남은 프로세스의 나가는 길도 닫힌다
+- 떼어 낸 명령은 중계 하나가 더 떠서 명령마다 메모리를 약 50MB 더 쓴다
 
 ## 3. 환경변수 contract
 

@@ -15,6 +15,8 @@ import { InjectionProxy } from './injection-proxy.js'
 import { CertManager } from './cert-manager.js'
 
 const MATERIALIZE_PATH = '/api/internal/secrets/materialize'
+/** 답이 없는 앱을 끝없이 기다리면 그 뒤의 갱신이 모두 밀린다 */
+const MATERIALIZE_TIMEOUT_MS = 60_000
 
 /** POSIX single-quote 이스케이프 (harness-bundler shellSingleQuote 동형). */
 export function shellSingleQuote(value) {
@@ -56,6 +58,7 @@ export async function fetchMaterialized({ proxyOrigin, workspaceId, token, grant
   const url = proxyOrigin.replace(/\/+$/, '') + MATERIALIZE_PATH
   const res = await doFetch(url, {
     method: 'GET',
+    signal: AbortSignal.timeout(MATERIALIZE_TIMEOUT_MS),
     headers: {
       authorization: `Bearer ${token}`,
       'x-workspace-id': workspaceId,
@@ -85,10 +88,11 @@ export async function fetchMaterialized({ proxyOrigin, workspaceId, token, grant
  *     record: (host: string, opts?: { blocked?: boolean }) => void,
  *     recordSecretUse?: (key: string, host: string) => void,
  *   },
+ *   isolatedSocket?: string,   // 네트워크를 뗀 셸이 쓸 소켓 파일(net-isolation.js)
  * }} opts
  * @returns {Promise<{ proxy: InjectionProxy, injectionMap: Map, placeholderByKey: Map, proxyUrl: string, caCertPath: string }>}
  */
-export async function startInjectionBroker({ secrets, proxyPort = 0, host = '127.0.0.1', certManager, logger, observer, egress }) {
+export async function startInjectionBroker({ secrets, proxyPort = 0, host = '127.0.0.1', certManager, logger, observer, egress, isolatedSocket }) {
   const cm = certManager ?? new CertManager()
   await cm.init()
 
@@ -104,9 +108,11 @@ export async function startInjectionBroker({ secrets, proxyPort = 0, host = '127
   const proxy = new InjectionProxy({ injectionMap, certManager: cm, logger, observer })
   proxy.updateEgressPolicy(egress ?? null)
   const addr = await proxy.start(proxyPort, host)
+  // 소켓을 열지 못해도 프록시는 그대로 쓴다. 부른 쪽이 `isolatedError` 를 보고 셸을 떼지 않는다
+  const isolatedError = isolatedSocket ? await proxy.startIsolated(isolatedSocket).then(() => null, (err) => err) : null
   const proxyUrl = `http://${host}:${addr.port}`
 
-  return { proxy, injectionMap, placeholderByKey, proxyUrl, caCertPath: cm.caCertPath }
+  return { proxy, injectionMap, placeholderByKey, proxyUrl, proxyPort: addr.port, isolatedError, caCertPath: cm.caCertPath }
 }
 
 /**
