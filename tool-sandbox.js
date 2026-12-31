@@ -50,8 +50,9 @@
  *    보호 **폴더**는 감싸기 전에 만들어 둔다. 파일은 명령 문자열 판정이 계속 본다.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, renameSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, renameSync } from 'node:fs'
 import { resolveJobsDir, resolveJobsMetaDir } from './job-keepalive.js'
+import { EGRESS_SOCKET_DIR, SHELL_RELAY, netIsolationState, setNetIsolationAvailable } from './net-isolation.js'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -140,15 +141,17 @@ export function mountTarget(p) {
  * 감싸기 인자. `background` 는 러너가 다시 떠도 살아야 해 `--die-with-parent` 를 붙이지 않는다
  * (백그라운드 잡은 keepalive 로 러너보다 오래 산다. 끝낼 때는 KillShell 이 프로세스 그룹에 신호를 보낸다).
  * `mountProc` 가 false 면 새 /proc 를 붙이지 않고 `--bind / /` 로 따라온 바깥 /proc 를 그대로 쓴다(아래 initToolSandbox).
- * @param {{ protectedPaths?: string[], background?: boolean, mountProc?: boolean }} [opts]
+ * `isolateNetwork` 면 네트워크를 새로 만들어 루프백만 남긴다(`net-isolation.js`).
+ * @param {{ protectedPaths?: string[], background?: boolean, mountProc?: boolean, isolateNetwork?: boolean }} [opts]
  */
-export function buildSandboxArgs({ protectedPaths = [], background = false, mountProc = state.mountProc } = {}) {
+export function buildSandboxArgs({ protectedPaths = [], background = false, mountProc = state.mountProc, isolateNetwork = false } = {}) {
   const args = [
     '--bind', '/', '/',
     '--dev', '/dev',
     ...(mountProc ? ['--proc', '/proc'] : []),
     '--unshare-user', '--uid', '0', '--gid', '0',
     '--unshare-pid',
+    ...(isolateNetwork ? ['--unshare-net'] : []),
     '--cap-drop', 'ALL',
     '--setenv', 'HOME', WRAPPED_HOME,
   ]
@@ -174,6 +177,7 @@ export function buildSandboxArgs({ protectedPaths = [], background = false, moun
   bind('--ro-bind-try', ROOT_NODE_MODULES)
   for (const dir of RUNNER_READONLY_DIRS) bind('--ro-bind-try', dir)
   for (const dir of APP_STAGING_DIRS) bind('--ro-bind-try', dir)
+  bind('--ro-bind-try', EGRESS_SOCKET_DIR)
   // 나중 마운트가 이긴다: 잡 폴더만 다시 쓰기로 연다. 잡 메타는 러너 상태(읽기 전용) 쪽 jobs-meta 에 있다
   bind('--bind-try', JOBS_DIR())
   for (const target of protectedTargets) bind('--ro-bind-try', target)
@@ -208,7 +212,7 @@ function ensureProtectedDirs(protectedPaths) {
   }
   try { mkdirSync(JOBS_DIR(), { recursive: true }) } catch { /* 같음 */ }
   // 없으면 덮을 자리가 없어 감싼 셸이 먼저 만들고 심을 수 있다
-  for (const dir of [...APP_STAGING_DIRS, WRAPPED_HOME, ROOT_NODE_MODULES]) {
+  for (const dir of [...APP_STAGING_DIRS, WRAPPED_HOME, ROOT_NODE_MODULES, EGRESS_SOCKET_DIR]) {
     try { mkdirSync(dir, { recursive: true }) } catch { /* 같음 */ }
   }
   try { mkdirSync(resolveJobsMetaDir(), { recursive: true }) } catch { /* 같음 */ }
@@ -349,7 +353,35 @@ export function initToolSandbox(deps = {}) {
   }
   state.enabled = true
   state.reason = null
+  const network = runNetworkCheck(state.bwrap, { spawn: deps.spawn, mountProc: state.mountProc })
+  setNetIsolationAvailable(network.pass, network.reason)
   return state
+}
+
+/**
+ * 네트워크를 뗀 셸로 점검한다: 네트워크가 러너와 다르고, 루프백 하나만 있고, 그 루프백이 살아 있어야 한다.
+ * @param {string} bwrap
+ * @param {{ spawn?: typeof spawnSync, mountProc?: boolean, runnerNetns?: string | null }} [deps]
+ * @returns {{ pass: boolean, reason: string | null }}
+ */
+export function runNetworkCheck(bwrap, { spawn = spawnSync, mountProc = state.mountProc, runnerNetns = readNetns() } = {}) {
+  const r = spawn(bwrap, [...buildSandboxArgs({ mountProc, isolateNetwork: true }), process.execPath, SHELL_RELAY, '--check'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  if (r.error || r.status !== 0) {
+    return { pass: false, reason: `네트워크를 뗀 셸 실행 실패: ${r.error?.message ?? `exit ${r.status} ${String(r.stderr ?? '').trim().slice(0, 200)}`}` }
+  }
+  const seen = Object.fromEntries(String(r.stdout ?? '').split('\n').map((l) => l.match(/^(\w+)=(.*)$/)).filter(Boolean).map((m) => [m[1], m[2]]))
+  const wrong = []
+  if (!runnerNetns || !/^net:\[\d+\]$/.test(seen.netns ?? '') || seen.netns === runnerNetns) wrong.push(`netns=${seen.netns ?? '없음'}(러너 ${runnerNetns ?? '모름'})`)
+  if (seen.interfaces !== 'lo') wrong.push(`interfaces=${seen.interfaces ?? '없음'}(기대 lo)`)
+  if (seen.loopback !== 'up') wrong.push(`loopback=${seen.loopback ?? '없음'}(기대 up)`)
+  return wrong.length === 0 ? { pass: true, reason: null } : { pass: false, reason: `점검 불일치: ${wrong.join('; ')}` }
+}
+
+function readNetns() {
+  try { return readlinkSync('/proc/self/ns/net') } catch { return null }
 }
 
 /**
@@ -362,15 +394,22 @@ export function isProcMountFailure(reason) {
 
 /**
  * 도구 자식 프로세스의 실행 파일과 인자를 감싼다. 꺼져 있으면 그대로 돌려준다.
+ * `network` 는 `planNetwork` 가 준 것이다. 떼어서 띄울 때는 셸 안에 프록시로 잇는 중계를 함께 띄운다.
  * @param {{ file: string, args: string[] }} spawnArgs
- * @param {{ protectedPaths?: string[], background?: boolean }} [opts]
+ * @param {{ protectedPaths?: string[], background?: boolean, network?: { isolate: boolean, route?: { port: number, socketPath: string } | null } }} [opts]
  */
 export function wrapToolSpawn(spawnArgs, opts = {}) {
   if (!state.enabled || !state.bwrap) return spawnArgs
   const protectedPaths = Array.isArray(opts.protectedPaths) ? opts.protectedPaths : []
   ensureProtectedDirs(protectedPaths)
   state.wrapped++
-  return { file: state.bwrap, args: [...buildSandboxArgs({ protectedPaths, background: opts.background }), spawnArgs.file, ...spawnArgs.args] }
+  const isolateNetwork = opts.network?.isolate === true
+  const route = isolateNetwork ? opts.network.route : null
+  const relay = route ? [process.execPath, '--max-old-space-size=64', SHELL_RELAY, String(route.port), route.socketPath] : []
+  return {
+    file: state.bwrap,
+    args: [...buildSandboxArgs({ protectedPaths, background: opts.background, isolateNetwork }), ...relay, spawnArgs.file, ...spawnArgs.args],
+  }
 }
 
 /**
@@ -387,7 +426,7 @@ export function toolSandboxRefusal() {
 
 /** `/health.toolSandbox` */
 export function toolSandboxState() {
-  return { ...state, selfCheck: state.selfCheck ? { ...state.selfCheck } : null }
+  return { ...state, selfCheck: state.selfCheck ? { ...state.selfCheck } : null, network: netIsolationState() }
 }
 
 export function _resetToolSandboxForTest() {

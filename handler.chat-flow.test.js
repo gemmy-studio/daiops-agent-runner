@@ -18,6 +18,7 @@ process.env.LLM_PROXY_URL = 'http://llm.test/api/internal/llm/messages'
 process.env.AGENT_RUNNER_TOKEN = 'tok'
 
 const { handleChat } = await import('./handler.js')
+const { netIsolationState } = await import('./net-isolation.js')
 
 const realFetch = globalThis.fetch
 /** @type {Array<{url: string, body: any}>} */
@@ -121,6 +122,17 @@ describe('handleChat 흐름', () => {
     assert.match(text, /안녕하세요/)
     assert.equal(llmCalls.length, 1)
     assert.equal(llmCalls[0].body.messages.at(-1).role, 'user')
+  })
+
+  it('앱이 보낸 네트워크 분리 단계를 턴을 시작할 때 건다', async () => {
+    // 이 컴퓨터는 네트워크를 뗄 수 없다고 본다(점검 전). required 면 거절하는 중이라고 적힌다
+    const refusedAfter = async (network_isolation) => {
+      llmQueue.push(textTurn('ok'))
+      await handleChat({ message: 'hi', session_id: `flow-net-${network_isolation}`, network_isolation }, fakeRes(), fakeReq())
+      return netIsolationState().refused
+    }
+    assert.equal(await refusedAfter('required'), true)
+    assert.equal(await refusedAfter(undefined), false)
   })
 
   it('보낸 system_prompt 와 model 이 LLM 요청에 실린다', async () => {

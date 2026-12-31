@@ -24,6 +24,8 @@ import { hasBuffer, markStarted, sweepOrphanedBuffers } from './event-buffer.js'
 import { admissionStats } from './tool-cpu-lane.js'
 import { initToolCgroup, toolCgroupState } from './tool-cgroup.js'
 import { initToolSandbox, toolSandboxState } from './tool-sandbox.js'
+import { onEgressPolicyChange, prepareSocketPath, setEgressRefresh, setEgressRoute, setNetIsolationAvailable, setOpenShellStopper } from './net-isolation.js'
+import { stopOpenNetworkShells } from './open-network-shells.js'
 import { previewInstallRequest, systemPackagesState } from './tools/install-system-package.js'
 
 const PORT = parseInt(process.env.AGENT_RUNNER_PORT ?? '8430', 10)
@@ -116,13 +118,33 @@ let injectionBroker = null
  */
 let egressObserver = null
 
+/** 네트워크를 뗀 셸이 쓸 소켓 자리. 만들 수 없는 곳(개발 PC)이면 null 이고 셸은 떼지 않는다 */
+function isolatedSocketPath() {
+  if (!toolSandboxState().network.available) return null
+  try {
+    return prepareSocketPath()
+  } catch (err) {
+    setNetIsolationAvailable(false, `소켓 자리를 만들지 못함: ${err instanceof Error ? err.message : err}`)
+    return null
+  }
+}
+
 /**
  * 주입 프록시 (재)초기화: cloud materialize → 프록시 기동/맵 갱신 → placeholder .integrations.env 기록.
  * 진짜 값은 프록시 프로세스 메모리에만. 실패는 fail-open(로그만) — 러너 자체는 계속 동작.
  * 필수 설정(LLM_PROXY_ORIGIN/WORKSPACE_ID/토큰) 누락 시(로컬 dev 등) 프록시 없이 진행.
  * @returns {Promise<{ ok: boolean, count?: number, error?: string }>}
  */
-async function initInjectionProxy() {
+function initInjectionProxy() {
+  // 부팅과 갱신이 겹쳐도 프록시는 하나만 뜬다
+  proxyInit = proxyInit.then(startOrUpdateProxy, startOrUpdateProxy)
+  return proxyInit
+}
+let proxyInit = Promise.resolve()
+setEgressRefresh(initInjectionProxy)
+setOpenShellStopper(stopOpenNetworkShells)
+
+async function startOrUpdateProxy() {
   if (!LLM_PROXY_ORIGIN || !WORKSPACE_ID || !AUTH_TOKEN) {
     console.warn('[injection-proxy] 필수 설정 누락(LLM_PROXY_ORIGIN/WORKSPACE_ID/토큰) — 프록시 미기동')
     return { ok: false, error: 'missing config' }
@@ -158,11 +180,17 @@ async function initInjectionProxy() {
       injectionBroker.placeholderByKey = placeholderByKey
       injectionBroker.proxy.updateMap(injectionMap)
       injectionBroker.proxy.updateEgressPolicy(egress)
+      await onEgressPolicyChange(injectionBroker.proxy.isEnforcing())
       await writePlaceholderEnvFile(INTEGRATIONS_ENV_PATH, placeholderByKey)
       console.log(`[injection-proxy] 갱신 — 시크릿 ${secrets.length}건, 바깥 통신 ${egress?.mode === 'enforce' ? '차단' : '관측'}`)
       return { ok: true, count: secrets.length }
     }
-    injectionBroker = await startInjectionBroker({ secrets, egress, logger: console, observer: egressObserver })
+    const socketPath = isolatedSocketPath()
+    injectionBroker = await startInjectionBroker({ secrets, egress, logger: console, observer: egressObserver, isolatedSocket: socketPath })
+    const { proxy, proxyPort, isolatedError } = injectionBroker
+    if (isolatedError) setNetIsolationAvailable(false, `소켓을 열지 못함: ${isolatedError.message}`)
+    else if (socketPath) setEgressRoute({ port: proxyPort, socketPath, isEnforcing: () => proxy.isEnforcing() })
+    await onEgressPolicyChange(proxy.isEnforcing()) // 이전 러너가 띄운 셸이 남아 있을 수 있다
     // 자식 셸이 프록시/CA를 쓰도록 process.env에 설정 (buildToolEnv가 자식 env로만 번역).
     process.env.DAIOPS_INJECTION_PROXY_URL = injectionBroker.proxyUrl
     process.env.DAIOPS_INJECTION_CA_PATH = injectionBroker.caCertPath

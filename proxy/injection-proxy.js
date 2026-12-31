@@ -32,7 +32,7 @@ import {
   PLACEHOLDER_PREFIX,
   SECRET_HOST_NOT_ALLOWED,
 } from './injection-core.js'
-import { buildEgressPolicy, egressBlockPayload } from './egress-policy.js'
+import { buildEgressPolicy, egressBlockPayload, isolatedBlockPayload } from './egress-policy.js'
 
 /** hop-by-hop 헤더 — 프록시가 업스트림/클라이언트로 전달하지 않는다(RFC 7230 §6.1 + proxy-*). */
 const HOP_BY_HOP = Object.freeze([
@@ -66,6 +66,12 @@ function writeRawJson(socket, status, body) {
   ]) + body)
 }
 
+const DEFAULT_PORT = { https: 443, http: 80 }
+/** TLS 로 시작하는 접속의 첫 바이트 */
+const TLS_HANDSHAKE = 0x16
+/** CONNECT 뒤 아무것도 보내지 않는 접속을 끊는 시간. https 서버의 기본값과 같다 */
+const FIRST_BYTE_TIMEOUT_MS = 120_000
+
 export class InjectionProxy {
   /**
    * @param {{
@@ -92,8 +98,13 @@ export class InjectionProxy {
      * 미주입이면 관측 없이 동작(하위호환).
      */
     this.observer = observer ?? null
-    this.server = null
-    this.mitm = null
+    /** 떠 있는 서버(평문 문과 그 뒤의 TLS 종단) */
+    this.servers = []
+  }
+
+  /** 허용 목록 밖을 막는 중인가 */
+  isEnforcing() {
+    return this.egressPolicy.mode === 'enforce'
   }
 
   /** 허용 목록 교체(재기동 없이 다음 요청부터 반영). cloud materialize 응답의 `egress` 를 넘긴다 */
@@ -108,10 +119,20 @@ export class InjectionProxy {
 
   /** @param {number} port @param {string} [host] */
   async start(port, host = '127.0.0.1') {
+    const server = await this._listen(false, port, host)
+    return server.address()
+  }
+
+  /** 네트워크를 뗀 셸(`net-isolation.js`)이 쓰는 문. 허용 목록을 받기 전에는 모두 막는다 */
+  async startIsolated(socketPath) {
+    await this._listen(true, socketPath)
+  }
+
+  async _listen(isolated, ...where) {
     await this.certManager.init()
 
-    // MITM용 https 서버 — CONNECT 소켓을 여기로 넘겨 TLS 종단 + 복호화된 요청 처리.
-    this.mitm = https.createServer(
+    // CONNECT 로 온 소켓을 받는 두 서버. TLS 면 mitm 이 풀어서, 평문 http 면 plain 이 그대로 처리한다
+    const mitm = https.createServer(
       {
         SNICallback: (servername, cb) => {
           this.certManager.getSecureContext(servername)
@@ -119,23 +140,29 @@ export class InjectionProxy {
             .catch((err) => cb(err))
         },
       },
-      (creq, cres) => this._handleDecrypted(creq, cres, 'https'),
+      (creq, cres) => this._handleDecrypted(creq, cres, 'https', isolated),
     )
-    this.mitm.on('clientError', (_e, sock) => sock.destroy())
-    this.mitm.on('upgrade', (creq, socket, head) => this._handleDecryptedUpgrade(creq, socket, head))
+    const plain = http.createServer((creq, cres) => this._handleDecrypted(creq, cres, 'http', isolated))
+    for (const [scheme, tunnel] of [['https', mitm], ['http', plain]]) {
+      tunnel.on('clientError', (_e, sock) => sock.destroy())
+      tunnel.on('upgrade', (creq, socket, head) => this._handleDecryptedUpgrade(creq, socket, head, scheme, isolated))
+    }
 
-    this.server = http.createServer((req, res) => this._handleAbsolute(req, res))
-    this.server.on('connect', (req, socket) => this._handleConnect(req, socket))
-    this.server.on('upgrade', (req, socket, head) => this._handleAbsoluteUpgrade(req, socket, head))
-    this.server.on('clientError', (_e, sock) => sock.destroy())
+    const server = http.createServer((req, res) => this._handleAbsolute(req, res, isolated))
+    server.on('connect', (_req, socket, head) => this._handleConnect(socket, head, mitm, plain))
+    server.on('upgrade', (req, socket, head) => this._handleAbsoluteUpgrade(req, socket, head, isolated))
+    server.on('clientError', (_e, sock) => sock.destroy())
 
-    await new Promise((resolve) => this.server.listen(port, host, resolve))
-    return this.server.address()
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(...where, resolve)
+    })
+    this.servers.push(server, mitm)
+    return server
   }
 
   async stop() {
-    await new Promise((r) => (this.server ? this.server.close(r) : r()))
-    await new Promise((r) => (this.mitm ? this.mitm.close(r) : r()))
+    for (const server of this.servers.splice(0)) await new Promise((r) => server.close(r))
   }
 
   /**
@@ -152,7 +179,7 @@ export class InjectionProxy {
   }
 
   /** plain http:// (absolute-form) 요청 처리. */
-  _handleAbsolute(req, res) {
+  _handleAbsolute(req, res, isolated) {
     let target
     try {
       target = new URL(req.url)
@@ -182,22 +209,40 @@ export class InjectionProxy {
         headers: req.headers,
         bodyBuf,
         res,
+        isolated,
       })
     })
   }
 
-  /** CONNECT — 200 후 소켓을 MITM https 서버로 넘김. */
-  _handleConnect(req, socket) {
+  /**
+   * CONNECT 에 200 을 답하고 첫 바이트를 보고 넘긴다. Node 22 의 fetch 는 http:// 도 CONNECT 로 보낸다.
+   * 어느 쪽이든 목적지는 터널 주소가 아니라 요청의 Host 이고, 차단 검사도 그것으로 한다.
+   */
+  _handleConnect(socket, head, mitm, plain) {
+    const drop = () => socket.destroy()
+    socket.on('error', drop)
+    socket.on('end', drop)
+    socket.setTimeout(FIRST_BYTE_TIMEOUT_MS, drop)
+    const pass = () => {
+      const first = socket.read(1)
+      if (first === null) return
+      socket.off('readable', pass)
+      socket.off('end', drop)
+      socket.setTimeout(0, drop)
+      socket.unshift(first)
+      const server = first[0] === TLS_HANDSHAKE ? mitm : plain
+      server.emit('connection', socket)
+    }
+    if (head.length > 0) socket.unshift(head)
+    socket.on('readable', pass)
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-    socket.on('error', () => socket.destroy())
-    this.mitm.emit('connection', socket)
   }
 
-  /** MITM으로 복호화된 https 요청 처리. */
-  _handleDecrypted(creq, cres, scheme) {
+  /** CONNECT 터널로 온 요청 처리(MITM으로 복호화한 https, 또는 평문 http). */
+  _handleDecrypted(creq, cres, scheme, isolated) {
     const hostHeader = creq.headers.host || ''
     const host = hostOnly(hostHeader)
-    const port = (hostHeader.match(/:(\d+)$/)?.[1]) || 443
+    const port = (hostHeader.match(/:(\d+)$/)?.[1]) || DEFAULT_PORT[scheme]
     this._collectBody(creq, (bodyBuf) => {
       this._forward({
         scheme,
@@ -208,6 +253,7 @@ export class InjectionProxy {
         headers: creq.headers,
         bodyBuf,
         res: cres,
+        isolated,
       })
     })
   }
@@ -217,22 +263,23 @@ export class InjectionProxy {
    * `upgrade` · `connection` 을 hop-by-hop 으로 지워 일반 GET 으로 보냈다. 그래서 허용 호스트가 맞아도
    * 업스트림이 그 경로를 일반 요청으로 받아 404 를 냈다(11/04 Lyria RealTime 실측). 치환 · 차단 규칙은 일반 요청과 같다.
    */
-  _handleDecryptedUpgrade(creq, socket, head) {
+  _handleDecryptedUpgrade(creq, socket, head, scheme, isolated) {
     const hostHeader = creq.headers.host || ''
     this._forwardUpgrade({
-      scheme: 'https',
+      scheme,
       host: hostOnly(hostHeader),
-      port: (hostHeader.match(/:(\d+)$/)?.[1]) || 443,
+      port: (hostHeader.match(/:(\d+)$/)?.[1]) || DEFAULT_PORT[scheme],
       path: creq.url,
       method: creq.method,
       headers: creq.headers,
       socket,
       head,
+      isolated,
     })
   }
 
   /** WebSocket 업그레이드(ws:// absolute-form). */
-  _handleAbsoluteUpgrade(req, socket, head) {
+  _handleAbsoluteUpgrade(req, socket, head, isolated) {
     let target
     try {
       target = new URL(req.url)
@@ -252,6 +299,7 @@ export class InjectionProxy {
       headers: req.headers,
       socket,
       head,
+      isolated,
     })
   }
 
@@ -260,9 +308,9 @@ export class InjectionProxy {
    * 업스트림이 업그레이드를 거절하면(404 · 401 등) 그 응답을 그대로 돌려주고 닫는다.
    * 101 뒤의 프레임은 치환하지 않는다(응답 본문과 같은 이유: 진짜 값은 요청 줄 · 헤더로만 나간다).
    */
-  _forwardUpgrade({ scheme, host, port, path, method, headers, socket, head }) {
+  _forwardUpgrade({ scheme, host, port, path, method, headers, socket, head, isolated }) {
     socket.on('error', () => socket.destroy())
-    const prepared = this._prepareOutbound({ host, path, headers, bodyBuf: null })
+    const prepared = this._prepareOutbound({ host, path, headers, bodyBuf: null, isolated })
     const { dest } = prepared
     if (prepared.blocked) {
       writeRawJson(socket, 403, prepared.blocked)
@@ -323,7 +371,7 @@ export class InjectionProxy {
    * 차단 검사 + 헤더 · URL · 바디 치환. 일반 요청(`_forward`)과 WebSocket 업그레이드(`_forwardUpgrade`)가
    * 같은 규칙을 쓰도록 한 곳에 둔다. 차단이면 `{ blocked: payload }` 를 돌려주고 업스트림에 아무것도 보내지 않는다.
    */
-  _prepareOutbound({ host, path, headers, bodyBuf }) {
+  _prepareOutbound({ host, path, headers, bodyBuf, isolated }) {
     const dest = hostOnly(host)
 
     // 헤더 치환 (원본 복사 — hop-by-hop 헤더 제거)
@@ -341,7 +389,7 @@ export class InjectionProxy {
     const blocked = detectBlockedSecrets(scanTexts, dest, this.injectionMap)
 
     // 허용 목록(ADR 42 2단계). 켠 AI 팀원만 막는다. 시크릿 차단이 먼저다(더 구체적인 사유)
-    const egressBlocked = blocked.length > 0 ? null : egressBlockPayload(this.egressPolicy, dest)
+    const egressBlocked = blocked.length > 0 ? null : (isolated ? isolatedBlockPayload : egressBlockPayload)(this.egressPolicy, dest)
 
     // A-3 1단계 — 목적지 호스트 관측. 경로·쿼리·헤더는 넘기지 않는다(토큰·PII 혼입 방지).
     this.observer?.record(dest, { blocked: blocked.length > 0 || egressBlocked !== null })
@@ -409,8 +457,8 @@ export class InjectionProxy {
   }
 
   /** 치환 후 업스트림으로 전달하고 응답을 그대로 파이프. */
-  _forward({ scheme, host, port, path, method, headers, bodyBuf, res }) {
-    const prepared = this._prepareOutbound({ host, path, headers, bodyBuf })
+  _forward({ scheme, host, port, path, method, headers, bodyBuf, res, isolated }) {
+    const prepared = this._prepareOutbound({ host, path, headers, bodyBuf, isolated })
     const { dest } = prepared
     if (prepared.blocked) {
       res.writeHead(403, {

@@ -26,7 +26,9 @@ import {
   rootDirs,
   mountTarget,
   _resetToolSandboxForTest,
+  runNetworkCheck,
 } from './tool-sandbox.js'
+import { EGRESS_SOCKET_DIR, SHELL_RELAY, _resetNetIsolationForTest } from './net-isolation.js'
 
 const SKILLS = '/workspace/.daiops/skills/'
 
@@ -255,8 +257,10 @@ describe('initToolSandbox, wrapToolSpawn', () => {
     const s = initToolSandbox({ exists: (p) => p === '/usr/bin/bwrap', spawn })
     assert.equal(s.enabled, true, s.reason)
     assert.equal(s.mountProc, false)
-    assert.equal(calls.length, 2)
+    // 세 번째는 네트워크 점검이다
+    assert.equal(calls.length, 3)
     assert.match(calls[1].at(-1), /\/proc\/\d+\/environ/)
+    assert.ok(calls[2].includes('--unshare-net') && !calls[2].includes('--proc'))
     const wrapped = wrapToolSpawn(plain).args
     assert.ok(!wrapped.includes('--proc'), '감쌀 때도 --proc 없이')
     for (const p of PROC_COVER_DIRS) assert.ok(wrapped.join(' ').includes(`--ro-bind-try ${p} ${p}`), p)
@@ -314,14 +318,14 @@ describe('initToolSandbox, wrapToolSpawn', () => {
     const { spawn, files } = passFor(BUNDLED_BWRAP)
     const s = initToolSandbox({ exists: () => true, spawn })
     assert.equal(s.enabled, true, s.reason)
-    assert.deepEqual(files, [BUNDLED_BWRAP])
+    assert.deepEqual(files, [BUNDLED_BWRAP, BUNDLED_BWRAP])
     assert.equal(wrapToolSpawn(plain).file, BUNDLED_BWRAP)
   })
   it('실은 것이 점검에 실패하면 이미지의 것으로 다시 점검한다', () => {
     const { spawn, files } = passFor('/usr/bin/bwrap')
     const s = initToolSandbox({ exists: () => true, spawn })
     assert.equal(s.enabled, true, s.reason)
-    assert.deepEqual(files, [BUNDLED_BWRAP, '/usr/bin/bwrap'])
+    assert.deepEqual(files, [BUNDLED_BWRAP, '/usr/bin/bwrap', '/usr/bin/bwrap'])
     assert.equal(s.bwrap, '/usr/bin/bwrap')
     assert.equal(s.reason, null)
   })
@@ -381,5 +385,55 @@ describe('initToolSandbox, wrapToolSpawn', () => {
     const s = initToolSandbox({ exists: () => true, spawn: () => { spawned = true; return { status: 0, stdout: '' } } })
     assert.equal(s.enabled, false)
     assert.equal(spawned, false)
+  })
+})
+
+describe('셸의 네트워크 떼기', () => {
+  const plain = { file: '/bin/bash', args: ['-c', 'echo hi'] }
+  const good = ['netns=net:[2]', 'interfaces=lo', 'loopback=up']
+  const checkWith = (lines, runnerNetns = 'net:[1]') => runNetworkCheck('/usr/bin/bwrap', { spawn: fakeSpawn(lines).spawn, runnerNetns })
+  beforeEach(() => { _resetToolSandboxForTest(); _resetNetIsolationForTest() })
+  afterEach(() => { _resetToolSandboxForTest(); _resetNetIsolationForTest() })
+
+  it('네트워크가 러너와 다르고 루프백만 있고 살아 있어야 통과', () => {
+    assert.deepEqual(checkWith(good), { pass: true, reason: null })
+    assert.match(checkWith(good, 'net:[2]').reason, /netns/)
+    assert.match(checkWith(good, null).reason, /러너 모름/)
+    assert.match(checkWith(['netns=unknown', ...good.slice(1)]).reason, /netns=unknown/)
+    assert.match(checkWith(['netns=net:[2]', 'interfaces=eth0,lo', 'loopback=up']).reason, /interfaces=eth0,lo/)
+    assert.match(checkWith(['netns=net:[2]', 'interfaces=lo', 'loopback=down']).reason, /loopback=down/)
+    assert.match(checkWith([]).reason, /netns=없음.*interfaces=없음.*loopback=없음/)
+    const failed = runNetworkCheck('/usr/bin/bwrap', { spawn: fakeSpawn([], { status: 1 }).spawn, runnerNetns: 'net:[1]' })
+    assert.match(failed.reason, /실행 실패/)
+  })
+
+  it('감싸기는 되는데 네트워크를 뗄 수 없으면 감싸기만 켠다', () => {
+    const lines = PASS_LINES.map((l) => (l.startsWith('runnerPid=') && process.pid <= 10 ? 'runnerPid=skipped' : l))
+    const s = initToolSandbox({ exists: (p) => p === '/usr/bin/bwrap', spawn: fakeSpawn(lines).spawn })
+    assert.equal(s.enabled, true, s.reason)
+    assert.equal(s.blocking, false)
+    assert.equal(toolSandboxState().network.available, false)
+    assert.match(toolSandboxState().network.reason, /점검 불일치/)
+  })
+
+  it('떼라고 한 명령만 떼고, 셸 안에 중계를 세워 프록시 소켓으로 잇는다', () => {
+    const lines = PASS_LINES.map((l) => (l.startsWith('runnerPid=') && process.pid <= 10 ? 'runnerPid=skipped' : l))
+    initToolSandbox({ exists: (p) => p === '/usr/bin/bwrap', spawn: fakeSpawn(lines).spawn })
+    assert.ok(!wrapToolSpawn(plain).args.includes('--unshare-net'))
+    assert.ok(!wrapToolSpawn(plain, { network: { isolate: false } }).args.includes('--unshare-net'))
+
+    const { args } = wrapToolSpawn(plain, { network: { isolate: true, route: { port: 5555, socketPath: '/run/daiops-egress/proxy.sock' } } })
+    const dash = args.indexOf('--')
+    assert.ok(args.indexOf('--unshare-net') < dash)
+    assert.deepEqual(args.slice(dash + 1), [process.execPath, '--max-old-space-size=64', SHELL_RELAY, '5555', '/run/daiops-egress/proxy.sock', '/bin/bash', '-c', 'echo hi'])
+
+    // 프록시가 아직 없으면 네트워크 없이 그대로 돌린다
+    const alone = wrapToolSpawn(plain, { background: true, network: { isolate: true, route: null } }).args
+    assert.ok(alone.includes('--unshare-net'))
+    assert.deepEqual(alone.slice(alone.indexOf('--') + 1), ['/bin/bash', '-c', 'echo hi'])
+  })
+
+  it('프록시 소켓 폴더를 읽기 전용으로 덮는다', () => {
+    assert.ok(buildSandboxArgs().join(' ').includes(`--ro-bind-try ${EGRESS_SOCKET_DIR} ${EGRESS_SOCKET_DIR}`))
   })
 })

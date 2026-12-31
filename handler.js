@@ -24,6 +24,7 @@ import { maskPlaceholders } from './proxy/injection-core.js'
 import { RepeatFailureGuard } from './repeat-failure-guard.js'
 import { WikiBudget } from './wiki-budget.js'
 import { logError } from './logger.js'
+import { beginTurnIsolation } from './net-isolation.js'
 
 /**
  * 샌드박스 기본 작업 디렉토리.
@@ -1719,6 +1720,8 @@ export async function handleChat(rawParams, res, req) {
         : undefined,
     /** PreToolUse 평가용 정책 (cloud-side에서 직렬화하여 전달) */
     policy: rawParams.policy && typeof rawParams.policy === 'object' ? rawParams.policy : DEFAULT_POLICY,
+    /** 셸의 네트워크를 뗄지: `required`, `preferred`. 없으면 프록시가 차단 중일 때만 뗀다(`net-isolation.js`) */
+    network_isolation: rawParams.network_isolation,
     /**
      * cloud가 처리할 수 있는 메모리 연산 선언(ADR 31). `['forget','revise']` 형태.
      * **미지정이면 `remember`만 노출**한다 — 구버전 cloud는 forget_request SSE를 처리하지 못해
@@ -1767,6 +1770,7 @@ export async function handleChat(rawParams, res, req) {
      */
     has_approval_channel: rawParams.has_approval_channel !== false,
   }
+  void beginTurnIsolation(params.network_isolation)
 
   // SSE 헤더
   res.writeHead(200, {
@@ -2402,6 +2406,8 @@ export async function handleChat(rawParams, res, req) {
           getToolEnv: () => Object.fromEntries(workspaceSecrets),
           // 감싼 도구 셸에서 읽기 전용으로 덮을 보호 경로(`tool-sandbox.js`). cloud 가 보낸 목록이 우선, 없으면 내장 목록
           getProtectedPaths: () => (Array.isArray(params.policy?.protectedPaths) ? params.policy.protectedPaths : PROTECTED_HARNESS_PATHS),
+          // 셸의 네트워크를 뗄지(`net-isolation.js`)
+          networkIsolation: params.network_isolation,
           // P3-a — 도구(Bash) 실행 중 stdout/stderr tail 라이브 전송. 휘발성(buffer 미누적).
           onToolProgress: (p) => emitEphemeralSse(sessionId, 'tool_progress', p),
           // 크레덴셜 주입 프록시가 "허용 호스트 아님"으로 막은 사건. 자식 프로세스의 403 본문에만
